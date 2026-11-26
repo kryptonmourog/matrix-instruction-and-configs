@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="v1.3.1"
+RELEASE_TAG="v1.3.2"
 PROJECT_URL="https://github.com/kryptonmourog/matrix-instruction-and-configs"
 RAW_ROOT="https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags"
 RAW_BASE="${RAW_ROOT}/${RELEASE_TAG}"
@@ -26,7 +26,7 @@ PLAYBOOK_VERSION="v2026.05.18.0"
 PROXY_PORT=10809
 DOCKER_BRIDGE_IP="172.17.0.1"
 # Мост Telegram: образ форка (на этом сервере) и роль для отдельного сервера, проверенные в этом релизе
-BRIDGE_IMAGE="ghcr.io/kryptonmourog/telegram-bridge-advanced:v0.2611.0-adv"
+BRIDGE_IMAGE="ghcr.io/kryptonmourog/telegram-bridge-advanced:v0.2611.0-adv.2"
 BRIDGE_ROLE_REPO="https://github.com/kryptonmourog/telegram-bridge-advanced-ansible.git"
 BRIDGE_ROLE_TAG="v0.2611.0-adv.2"
 BRIDGE_ROLE_DIR="telegram-advanced"
@@ -1762,6 +1762,7 @@ with open(env_path, encoding="utf-8") as f:
 with open(path, encoding="utf-8") as f:
     lines = f.read().split("\n")
 out, inside = [], False
+saved_bridge_image = ""
 for line in lines:
     if line.strip() == begin:
         inside = True
@@ -1771,6 +1772,8 @@ for line in lines:
         continue
     if not inside:
         out.append(line)
+    elif line.startswith("telegram_bridge_image:"):
+        saved_bridge_image = line
 while out and not out[-1].strip():
     out.pop()
 
@@ -1843,6 +1846,11 @@ if mode == "local":
     multi("matrix_bridge_mautrix_telegram_configuration_extension_yaml",
           "matrix_bridge_mautrix_telegram_configuration_extension_yaml: |\n" + "\n".join("  " + l for l in ext))
 elif mode == "remote":
+    if "telegram_bridge_image" not in top:
+        if saved_bridge_image:
+            entries.append(("telegram_bridge_image", None, saved_bridge_image))
+        else:
+            scalar("telegram_bridge_image", q(image))
     scalar("telegram_api_id", env["TG_API_ID"])
     scalar("telegram_api_hash", q(env["TG_API_HASH"]))
     scalar("telegram_bridge_language", "ru")
@@ -2315,6 +2323,25 @@ PYEOF
     fi
 }
 
+bridge_bump_image() {
+    local file="$1" key previous_image="${BRIDGE_IMAGE%.*}.1"
+    case "$BRIDGE_KIND" in
+        local)
+            case "$(yaml_value "$file" matrix_bridge_mautrix_telegram_container_image_self_build)" in true | yes) return 0 ;; esac
+            key=matrix_bridge_mautrix_telegram_container_image
+            ;;
+        remote)
+            case "$(yaml_value "$file" telegram_bridge_image_source)" in '' | registry) ;; *) return 0 ;; esac
+            key=telegram_bridge_image
+            ;;
+        *) return 0 ;;
+    esac
+    [ "$(yaml_value "$file" "$key")" = "$previous_image" ] || return 0
+    cp -p "$file" "$file.bak-$(date +%Y%m%d-%H%M%S)-telegram" || die "не удалось сохранить копию $file"
+    yaml_set "$file" "$key" "\"$BRIDGE_IMAGE\"" || die "не удалось обновить образ моста в $file"
+    note "Образ моста: ${previous_image##*:} → ${BRIDGE_IMAGE##*:}"
+}
+
 bridge_update_steps() {
     run_step "Роль моста" bridge_fetch_role
     run_step "Обновление моста на ${BRIDGE_HOST:-сервере моста}" bridge_run_site
@@ -2734,6 +2761,7 @@ run_update() {
     run_step "Версия плейбука в vars.yml" bump_validated_version "$UPDATE_CONFIG"
     case "$BRIDGE_KIND" in local | remote) bridge_ensure_no_proxy "$UPDATE_CONFIG" ;; esac
     STEP_HINT="до 30 минут, подробности: tail -f $LOG_FILE"
+    bridge_bump_image "$UPDATE_CONFIG"
     run_step "Обновление Matrix" update_matrix
     [ "$BRIDGE_KIND" != remote ] || bridge_update_steps
     STEP_HINT=""
