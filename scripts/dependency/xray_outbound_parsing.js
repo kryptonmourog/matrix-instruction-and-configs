@@ -465,7 +465,7 @@ class HysteriaStreamSettings extends CommonClass {
         let udphopIntervalMax = 30;
         if (json.udphop) {
             udphopPort = json.udphop.port || '';
-            // Backward compatibility: if old 'interval' exists, use it for both min/max
+            // В старых настройках interval задаёт обе границы интервала.
             if (json.udphop.interval !== undefined) {
                 udphopIntervalMin = json.udphop.interval;
                 udphopIntervalMax = json.udphop.interval;
@@ -588,7 +588,7 @@ class UdpMask extends CommonClass {
             case 'header-utp':
             case 'header-wechat':
             case 'header-wireguard':
-                return {}; // No settings needed
+                return {}; // Дополнительные настройки не нужны.
             default:
                 return settings;
         }
@@ -790,7 +790,7 @@ class Outbound extends CommonClass {
         return ["tcp", "ws", "http", "grpc", "httpupgrade", "xhttp"].includes(this.stream.network);
     }
 
-    //this is used for xtls-rprx-vision
+    // Проверка для режима xtls-rprx-vision.
     canEnableTlsFlow() {
         if ((this.stream.security != 'none') && (this.stream.network === "tcp")) {
             return this.protocol === Protocols.VLESS;
@@ -798,7 +798,7 @@ class Outbound extends CommonClass {
         return false;
     }
 
-    // Vision seed applies only when vision flow is selected
+    // Начальное значение для Vision применяется только в режиме Vision.
     canEnableVisionSeed() {
         if (!this.canEnableTlsFlow()) return false;
         const flow = this.settings?.flow;
@@ -815,19 +815,19 @@ class Outbound extends CommonClass {
     }
 
     canEnableMux() {
-        // Disable Mux if flow is set
+        // Отключаем Mux, если задан параметр flow.
         if (this.settings.flow && this.settings.flow !== '') {
             this.mux.enabled = false;
             return false;
         }
 
-        // Disable Mux if network is xhttp
+        // Отключаем Mux для транспорта xhttp.
         if (this.stream.network === 'xhttp') {
             this.mux.enabled = false;
             return false;
         }
 
-        // Allow Mux only for these protocols
+        // Разрешаем Mux только для перечисленных протоколов.
         return [
             Protocols.VMess,
             Protocols.VLESS,
@@ -882,7 +882,7 @@ class Outbound extends CommonClass {
         return {
             protocol: this.protocol,
             settings: settingsOut,
-            // Only include tag, streamSettings, sendThrough, mux if present and not empty
+            // Добавляем tag, streamSettings, sendThrough и mux, только если они заданы и непусты.
             ...(this.tag ? { tag: this.tag } : {}),
             ...(stream ? { streamSettings: stream } : {}),
             ...(this.sendThrough ? { sendThrough: this.sendThrough } : {}),
@@ -1017,13 +1017,13 @@ class Outbound extends CommonClass {
                 return null;
         }
         let remark = decodeURIComponent(url.hash);
-        // Remove '#' from url.hash
+        // Убираем начальный символ # из url.hash.
         remark = remark.length > 0 ? remark.substring(1) : 'out-' + protocol + '-' + port;
         return new Outbound(remark, protocol, settings, stream);
     }
 
     static fromHysteriaLink(link) {
-        // Parse hysteria2://password@address:port[?param1=value1&param2=value2...][#remarks]
+        // Разбираем ссылку вида hysteria2://пароль@адрес:порт[?параметр=значение][#описание].
         const regex = /^hysteria2?:\/\/([^@]+)@([^:?#]+):(\d+)([^#]*)(#.*)?$/;
         const match = link.match(regex);
 
@@ -1032,19 +1032,19 @@ class Outbound extends CommonClass {
         let [, password, address, port, params, hash] = match;
         port = parseInt(port);
 
-        // Parse URL parameters if present
+        // Разбираем параметры URL, если они заданы.
         let urlParams = new URLSearchParams(params);
 
-        // Create stream settings with hysteria network
+        // Создаём настройки соединения с транспортом hysteria.
         let stream = new StreamSettings('hysteria', 'none');
 
-        // Set hysteria stream settings
+        // Задаём параметры транспорта hysteria.
         stream.hysteria.auth = password;
         stream.hysteria.congestion = urlParams.get('congestion') ?? '';
         stream.hysteria.up = urlParams.get('up') ?? '0';
         stream.hysteria.down = urlParams.get('down') ?? '0';
         stream.hysteria.udphopPort = urlParams.get('udphopPort') ?? '';
-        // Support both old single interval and new min/max range
+        // Поддерживаем и прежний фиксированный интервал, и новые границы диапазона.
         if (urlParams.has('udphopInterval')) {
             const interval = parseInt(urlParams.get('udphopInterval'));
             stream.hysteria.udphopIntervalMin = interval;
@@ -1054,7 +1054,7 @@ class Outbound extends CommonClass {
             stream.hysteria.udphopIntervalMax = parseInt(urlParams.get('udphopIntervalMax') ?? '30');
         }
 
-        // Optional QUIC parameters
+        // Необязательные параметры QUIC.
         if (urlParams.has('initStreamReceiveWindow')) {
             stream.hysteria.initStreamReceiveWindow = parseInt(urlParams.get('initStreamReceiveWindow'));
         }
@@ -1077,10 +1077,10 @@ class Outbound extends CommonClass {
             stream.hysteria.disablePathMTUDiscovery = urlParams.get('disablePathMTUDiscovery') === 'true';
         }
 
-        // Create settings
+        // Создаём настройки соединения.
         let settings = new Outbound.HysteriaSettings(address, port, 2);
 
-        // Extract remark from hash
+        // Извлекаем описание из фрагмента URL.
         let remark = hash ? decodeURIComponent(hash.substring(1)) : `out-hysteria-${port}`;
 
         return new Outbound(remark, Protocols.Hysteria, settings, stream);
@@ -1341,7 +1341,7 @@ Outbound.VLESSSettings = class extends CommonClass {
             flow: this.flow,
             encryption: this.encryption,
         };
-        // Only include Vision settings when flow is set
+        // Добавляем настройки Vision только при заданном flow.
         if (this.flow && this.flow !== '') {
             if (this.testpre > 0) {
                 result.testpre = this.testpre;

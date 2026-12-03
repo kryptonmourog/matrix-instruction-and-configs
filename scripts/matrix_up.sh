@@ -48,7 +48,7 @@ exec 8>&1 9>&2
 
 # ---------- интерфейс: gum в терминале, обычный текст без него ----------
 
-UI=plain          # gum | plain
+UI=plain          # Режим интерфейса: gum или plain
 UI_REQUEST=auto   # plain - если передан --plain
 GUM=""
 GUM_VERSION="2.0.2"
@@ -56,7 +56,7 @@ GUM_SHA256_X86_64="d842e06d93dbed90af48cb8dd10698db6f22e331fc40346bb37bbc753109e
 GUM_SHA256_ARM64="8ebf8b54ec1e8c81f2bb58b59ff9b70998186a4d11375f0cf357b80e0ccfa1d5"
 UI_ACCENT="#1FD7A3"
 UI_ACCENT_TEXT="#18252B"
-# Keep gum's built-in pink and purple defaults from leaking into the TUI.
+# Задаём цвета явно, чтобы gum не добавлял в панель розовый и фиолетовый.
 export GUM_CHOOSE_CURSOR_FOREGROUND="$UI_ACCENT"
 export GUM_CHOOSE_HEADER_FOREGROUND="$UI_ACCENT"
 export GUM_CHOOSE_SELECTED_FOREGROUND="$UI_ACCENT"
@@ -327,7 +327,7 @@ prompt_value() {
             1)
                 clear_gum_line
                 exit "$BACK"
-                ;; # Esc
+                ;; # Клавиша Esc
             *) cancel_input ;;
         esac
     else
@@ -1786,7 +1786,7 @@ for i, line in enumerate(out):
 
 
 def section(key):
-    """Text of a top-level key with its indented continuation."""
+    """Текст ключа верхнего уровня вместе со строками продолжения с отступом."""
     i = top[key]
     j = i + 1
     while j < len(out) and (not out[j].strip() or out[j][0] in " \t#-"):
@@ -1796,7 +1796,7 @@ def section(key):
 
 q = json.dumps
 yes = lambda v: "true" if v in ("true", "yes") else "false"
-entries = []  # (key, single-line value or None, text)
+entries = []  # (ключ, однострочное значение или None, исходный текст)
 
 
 def scalar(key, value):
@@ -1878,8 +1878,8 @@ elif mode == "remote":
             scalar("matrix_synapse_experimental_features_msc3202_transaction_extensions_enabled", "true")
 
 block, conflicts, changed = [], [], []
-# Synapse uses the Xray HTTP proxy for outbound traffic. The local bridge (or wsproxy for a remote bridge)
-# must bypass it, otherwise Synapse sends local appservice requests through the proxy and gets HTTP 503.
+# Synapse отправляет внешние запросы через HTTP-прокси Xray. К локальному мосту или wsproxy
+# для удалённого моста нужен прямой доступ, иначе запросы к службе приложений получат HTTP 503.
 local_peer = "matrix-mautrix-telegram" if mode == "local" else "matrix-telegram-wsproxy"
 if need_xray == "yes" and "your_proxy_no_proxy" in top:
     i = top["your_proxy_no_proxy"]
@@ -2041,8 +2041,8 @@ bridge_verify() {
     fi
 }
 
-# Verify that a local bridge stays up. The playbook can otherwise observe it during a short interval between
-# crash-loop restarts and report it as running.
+# Проверяем, что локальный мост продолжает работать. При циклическом перезапуске
+# плейбук может застать мост между сбоями и принять его за работающий.
 bridge_check_local() {
     local unit=matrix-mautrix-telegram before after attempt
     for attempt in 1 2; do
@@ -2053,9 +2053,9 @@ bridge_check_local() {
             note "Мост работает"
             return 0
         fi
-        # The bot's cross-signing keys on the server don't match the database: it has no key (a bridge
-        # whose database is gone) or an old one (the bridge ran elsewhere meanwhile). The key that fits is
-        # lost, so let the bridge make new ones
+        # Ключи перекрёстной подписи бота на сервере расходятся с базой моста. В базе ключа
+        # может не быть после её потери или он мог устареть, пока мост работал в другом месте.
+        # Подходящий ключ утрачен, поэтому разрешаем мосту создать новые ключи.
         if [ "$attempt" != 1 ] || ! journalctl -u "$unit" -n 50 --no-pager 2> /dev/null \
             | grep -qE "Server already has cross-signing keys, but no key in database|Failed to verify with recovery key"; then
             break
@@ -2266,7 +2266,7 @@ $wired
         ui_yes_no "Удалить и данные моста (/matrix/mautrix-telegram)? Вход в Telegram и связи комнат пропадут, повторная установка начнёт заново." no || rc=$?
         if [ "$rc" -eq 0 ]; then
             rm -rf /matrix/mautrix-telegram
-            # With Postgres the logins and the bot's encryption key live in its database, not in the directory
+            # При использовании PostgreSQL сессии и ключ шифрования бота хранятся в базе данных.
             if docker ps --format '{{.Names}}' 2> /dev/null | grep -qx matrix-postgres; then
                 docker exec matrix-postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -qc "DROP DATABASE IF EXISTS matrix_mautrix_telegram WITH (FORCE)"' >> "$LOG_FILE" 2>&1 \
                     || warn "базу matrix_mautrix_telegram в Postgres удалить не удалось, подробности в $LOG_FILE"
@@ -2295,8 +2295,8 @@ bridge_run_uninstall() {
 }
 
 # Обновление: отдельный мост обновляется вместе с Matrix (роль и образ своей версии)
-# Synapse behind Xray must reach the bridge or wsproxy directly. Installations created before this fix only
-# listed the core Matrix services in your_proxy_no_proxy.
+# При работе через Xray службе Synapse нужен прямой доступ к мосту или wsproxy.
+# В прежних установках в your_proxy_no_proxy перечислены только основные сервисы Matrix.
 bridge_ensure_no_proxy() {
     local file="$1" peer=matrix-mautrix-telegram
     [ "$BRIDGE_KIND" = local ] || peer=matrix-telegram-wsproxy

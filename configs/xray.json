@@ -46,9 +46,9 @@
               {
 // ВАШ USER ID (то что стоит после "vless://" и до "@ip.вашего.сервера")
                 "id": "",
-                // encryption
+                // Метод шифрования
                 "encryption": "none",
-                // flow
+                // Режим управления потоком
                 "flow": ""
               }
             ]
@@ -56,24 +56,24 @@
         ]
       },
       "streamSettings": {
-        // type
+        // Тип транспорта
         "network": "",
-        // security
+        // Защита соединения
         "security": "",
         "realitySettings": {
-          // pbk
+          // Открытый ключ (pbk)
           "publicKey": "",
-          // fp
+          // Отпечаток клиента (fp)
           "fingerprint": "",
-          // sni
+          // Имя сервера (sni)
           "serverName": "",
-          // sid
+          // Короткий идентификатор (sid)
           "shortId": "",
-          // spx
+          // Начальный путь (spx)
           "spiderX": "/"
         },
         "xhttpSettings": {
-          // path
+          // Путь запроса
           "path": "/",
           "mode": "auto",
           "extra": {
@@ -120,12 +120,12 @@
       },
       // Глобальные DNS для всего остального
       {
-        "address": "1.1.1.1",     // DNS Cloudflare
+        "address": "1.1.1.1",     // DNS-сервер Cloudflare
         "port": 53,
         "domains": [] // "все остальные"
       },
       {
-        "address": "8.8.8.8",     // DNS Google
+        "address": "8.8.8.8",     // DNS-сервер Google
         "port": 53,
         "domains": [] // "все остальные"
       }

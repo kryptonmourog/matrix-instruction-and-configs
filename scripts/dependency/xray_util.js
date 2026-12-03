@@ -316,7 +316,7 @@ class ObjectUtil {
     }
 
     static equals(a, b) {
-        // shallow, symmetric comparison so newly added fields also affect equality
+        // Сравниваем поля обоих объектов на одном уровне, включая добавленные поля.
         const aKeys = Object.keys(a);
         const bKeys = Object.keys(b);
         if (aKeys.length !== bKeys.length) return false;
@@ -512,7 +512,7 @@ class Wireguard {
 
 class ClipboardManager {
     static copyText(content = "") {
-        // !! here old way of copying is used because not everyone can afford https connection
+        // Старый способ копирования работает и при подключении без HTTPS.
         return new Promise((resolve) => {
             try {
                 const textarea = window.document.createElement('textarea');
@@ -897,7 +897,7 @@ class IntlUtil {
         const language = LanguageManager.getLanguage()
         const now = new Date()
 
-        // Handle delayed start (negative expiryTime values)
+        // Отрицательное значение expiryTime означает отложенный запуск.
         const diff = date < 0
             ? Math.round(date / (1000 * 60 * 60 * 24))
             : Math.round((date - now) / (1000 * 60 * 60 * 24))
