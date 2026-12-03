@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="v1.3.2"
+RELEASE_TAG="v1.3.3"
 PROJECT_URL="https://github.com/kryptonmourog/matrix-instruction-and-configs"
 RAW_ROOT="https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags"
 RAW_BASE="${RAW_ROOT}/${RELEASE_TAG}"
@@ -26,9 +26,9 @@ PLAYBOOK_VERSION="v2026.05.18.0"
 PROXY_PORT=10809
 DOCKER_BRIDGE_IP="172.17.0.1"
 # Мост Telegram: образ форка (на этом сервере) и роль для отдельного сервера, проверенные в этом релизе
-BRIDGE_IMAGE="ghcr.io/kryptonmourog/telegram-bridge-advanced:v0.2611.0-adv.2"
+BRIDGE_IMAGE="ghcr.io/kryptonmourog/telegram-bridge-advanced:v0.2611.0-adv.3"
 BRIDGE_ROLE_REPO="https://github.com/kryptonmourog/telegram-bridge-advanced-ansible.git"
-BRIDGE_ROLE_TAG="v0.2611.0-adv.2"
+BRIDGE_ROLE_TAG="v0.2611.0-adv.3"
 BRIDGE_ROLE_DIR="telegram-advanced"
 BRIDGE_SSH_KEY="/root/.ssh/matrix_up_telegram"
 BRIDGE_WSPROXY_DIR="/opt/matrix-telegram-wsproxy"
@@ -2324,7 +2324,7 @@ PYEOF
 }
 
 bridge_bump_image() {
-    local file="$1" key previous_image="${BRIDGE_IMAGE%.*}.1"
+    local file="$1" key current tag="${BRIDGE_IMAGE##*:}" base="${BRIDGE_IMAGE%.*}"
     case "$BRIDGE_KIND" in
         local)
             case "$(yaml_value "$file" matrix_bridge_mautrix_telegram_container_image_self_build)" in true | yes) return 0 ;; esac
@@ -2336,10 +2336,18 @@ bridge_bump_image() {
             ;;
         *) return 0 ;;
     esac
-    [ "$(yaml_value "$file" "$key")" = "$previous_image" ] || return 0
+    # Только закреплённый выпуск форка (…-adv.N), и только если он старее нашего: плавающий тег …-adv
+    # получает выпуски обычной загрузкой образа, чужие образы и теги новее нашего не трогаются.
+    current="$(yaml_value "$file" "$key")"
+    case "$current" in
+        "$base".[0-9]*) ;;
+        *) return 0 ;;
+    esac
+    [ "$current" = "$BRIDGE_IMAGE" ] && return 0
+    [ "$(printf '%s\n%s\n' "${current##*.}" "${tag##*.}" | sort -V | tail -1)" = "${tag##*.}" ] || return 0
     cp -p "$file" "$file.bak-$(date +%Y%m%d-%H%M%S)-telegram" || die "не удалось сохранить копию $file"
     yaml_set "$file" "$key" "\"$BRIDGE_IMAGE\"" || die "не удалось обновить образ моста в $file"
-    note "Образ моста: ${previous_image##*:} → ${BRIDGE_IMAGE##*:}"
+    note "Образ моста: ${current##*:} → $tag"
 }
 
 bridge_update_steps() {
