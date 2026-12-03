@@ -1,70 +1,77 @@
-# Matrix. Instructions and Configs
-The repository this is based on:
-[https://github.com/spantaleev/matrix-docker-ansible-deploy](https://github.com/spantaleev/matrix-docker-ansible-deploy)
+# A Matrix server with Element and a Telegram bridge
 
-## Short Guide
-**Command to run the installation script (copy and run ON THE SERVER):**
-```bash
-curl -O https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.3.3/scripts/matrix_up.sh && chmod +x matrix_up.sh && sudo ./matrix_up.sh
-```
+[Русский](README.md) · **English**
 
-In a terminal the script shows a [gum](https://github.com/charmbracelet/gum) interface: one question at a time with suggested defaults (subdomains are derived from the main domain), **Esc goes back to the previous question**, and a review screen at the end lets you fix any value. Installation runs step by step with a spinner, the detailed output goes to `/var/log/matrix_up.log`, and on error the script shows the last lines of the log. gum is downloaded once (pinned version and checksum) to `/usr/local/lib/matrix_up/` and reused on later runs; it is not added to `PATH`. Without a terminal, if gum is unavailable, or with `--plain`, the script uses plain text mode; there you go back by answering `<`. When answers do not come from the keyboard (a file or another program), there is no review screen; the parameter table is just printed.
+`matrix-up` installs a Matrix homeserver (Synapse), the Element web client, calls and push notifications on Ubuntu. After installation, the same command opens a terminal control panel where you can update the server, add admin interfaces and connect Telegram. The services run in Docker using the [matrix-docker-ansible-deploy playbook](https://github.com/spantaleev/matrix-docker-ansible-deploy).
 
-After the first run the script installs itself, and from then on it is available as the **`sudo matrix-up`** command (or `matrix_up`). On a server with Matrix installed the command opens a control panel: service status, update, installing and removing the admin panels and the Telegram bridge, changing parameters with reinstall, installation log. Without Matrix installed it starts the installation.
+## Install on the Matrix server
 
-**Admin panels.** Both can be installed at the same time; the installer asks about each:
-- **Ketesa** (formerly synapse-admin) is the full-featured one: users, rooms, media, sessions, MAS. It lives on the Matrix domain at `https://<Matrix domain>/synapse-admin/`, no extra domain needed.
-- **Element Admin** is simpler and needs its own subdomain.
+1. **Prepare the server and DNS.** You need Ubuntu with `sudo` access, a public IP address and a domain. For a user ID such as `@anna:example.org`, the base domain is `example.org`. Point it and the subdomains you choose to the Matrix server's IP address.
 
-Either one can be installed or removed later from the `sudo matrix-up` panel: the script changes one line in `vars.yml` (with a backup) and applies the playbook.
+   | Service | Default address for `example.org` |
+   |---|---|
+   | Matrix homeserver and Element Web | `mat.example.org`, `elem.example.org` |
+   | Calls via Coturn and Element Call | `turn.example.org`, `call.example.org` |
+   | Push notifications via ntfy | `ntfy.example.org` |
+   | Element Admin and Telegram direct media | `admin.example.org` and `tm.example.org`, each needed only if you enable that feature |
 
-**Telegram bridge** ([telegram-bridge-advanced](https://github.com/kryptonmourog/telegram-bridge-advanced), my fork of mautrix-telegram: folders as spaces, comments, polls and more). The installer asks whether to install it and where:
-- **On this server**, with the playbook's built-in role and the fork's image. Telegram must be reachable from the server; with Xray the bridge reaches Telegram through it (SOCKS5).
-- **On a separate server**, a VPS abroad, when Telegram isn't reachable from the Matrix server. The bridge is installed by [telegram-bridge-advanced-ansible](https://github.com/kryptonmourog/telegram-bridge-advanced-ansible) (placed in the playbook directory as `telegram-advanced`); the bridge connects to the Matrix server itself through wsproxy, no new ports are needed. The script logs in to the VPS over SSH as root with its own key `/root/.ssh/matrix_up_telegram`: it shows the public key, which you add by hand or by typing the VPS root password. Optionally, direct media (a separate subdomain pointing to the Matrix server).
+2. **Download and run the installer** in a terminal on the Matrix server. On a fresh installation it upgrades system packages, creates a 4 GiB swap file if one is missing, installs Docker and Ansible, and enables UFW with rules for SSH and the Matrix services.
 
-The following questions depend on the choice: `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org/apps), encryption of private chats, and for a separate server its address, SSH port and direct media. The bridge settings go to `vars.yml` as a separate block (`# >>> matrix-up: мост Telegram`). After the installation send `login qr` to `@telegrambot:<domain>`.
+   ```bash
+   curl -fL -o matrix_up.sh https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.3.3/scripts/matrix_up.sh && sudo bash matrix_up.sh
+   ```
 
-In the `sudo matrix-up` panel the bridge can be installed on a running server (including one installed by earlier versions of the script), removed (the built-in mautrix-telegram, original or the fork, and a bridge on a separate server; Matrix rooms stay, the bridge database can be kept), the original mautrix-telegram can be switched to the fork keeping its database and login, and a bridge installed on a separate server by hand (wsproxy on the Matrix server) can be taken over by the script. `--update` updates the bridge on a separate server too.
+3. **Choose your settings.** The prompts are in Russian. The installer suggests subdomains and asks for a Let's Encrypt contact email and a Matrix admin account. Press Enter at the password prompt to generate a password. Both admin interfaces are optional and can run together. Ketesa manages users, rooms and media at `https://mat.example.org/synapse-admin/`. Element Admin opens on its own subdomain. If you need Xray for outbound connections, have a `vless://` link ready. You can add Telegram later.
 
-When an encrypted bridge returns to a server where the bot still has cross-signing keys from another database, a local installation automatically replaces the unavailable old key. For a bridge on a separate server, the role cannot detect this before the first start. If such a bridge exits with `Failed to verify with recovery key`, replace the `recovery_key` value in its database with `overwrite` and restart the bridge.
+4. **Review the settings and sign in to Element.** You can edit any field on the review screen before installation starts. Press Esc during setup to go back one question. For plain text, add `--plain` and enter `<` to go back. Once installation finishes, the script prints the Element Web address and the credentials for the admin account it created.
 
-Answers and generated secrets are stored in `/etc/matrix_up/matrix.env`, so a reinstall only asks for the admin login and password and keeps the database password and keys. The `.env` file that earlier versions kept next to the script is moved there automatically. If the server already has an installation (including one made by earlier versions of the script), its domains and secrets are imported automatically too. The script prompts are in Russian.
+## Use Telegram in Element
 
-**Updating an existing server** (including one installed by earlier versions of the script):
-```bash
-sudo matrix-up --update
-```
-If there is no `matrix-up` command yet (the server was installed by a version before v1.2.0):
-```bash
-curl -O https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.3.3/scripts/matrix_up.sh && chmod +x matrix_up.sh && sudo ./matrix_up.sh --update
-```
-The same command without `--update` opens the panel, which is how to install the Telegram bridge on a server installed by earlier versions of the script.
+The bridge maps Telegram folders to Matrix spaces and carries over archived chats, pinned chats and notification settings. Channel comments appear in a thread under each post. You can reply in that thread with text or files. Polls work in both directions, and bot chats support buttons. On a new bridge, each user gets their own channel rooms, while supergroups and forums are shared. [Features of the telegram-bridge-advanced fork](https://github.com/kryptonmourog/telegram-bridge-advanced/blob/folder-spaces/README.md)
 
-First, `--update` checks whether a newer release of the script with the same major version (v1.x) is out; if so, it downloads it, verifies it and continues with the new version. It never switches to the next major version (v2.0.0) on its own, it only warns. To stay on the current version: `sudo matrix-up --update --no-self-update`.
+**Choose where to run the bridge** during installation or later from `sudo matrix-up`. Both options require a Telegram application `api_id` and `api_hash`. [Get them from my.telegram.org](https://my.telegram.org/apps)
 
-`--update` asks nothing and does not regenerate `vars.yml`, so your manual edits stay. It moves the playbook to the version tested in this release (a newer one is not rolled back), updates the roles and runs the installation. The previous `vars.yml` is backed up.
+| Bridge location | When to use it | How it connects |
+|---|---|---|
+| Matrix server | The server can reach Telegram | The playbook runs the fork's image locally. If you enable Xray in the installer, the bridge uses its SOCKS5 proxy. |
+| Separate VPS | Another server has access to Telegram | Enter the VPS address and SSH port. The installer shows its public SSH key. Add it for the root account on the VPS manually or use the password login offered by the installer. The bridge connects back to Matrix through wsproxy, so the VPS needs no inbound port for bridge traffic. |
 
-New installations use bridge image `v0.2611.0-adv.3`. During `--update`, a bridge on this server or a separate VPS pinned to the official `v0.2611.0-adv.2` image moves to `adv.3`, retaining its database and sessions. The floating `v0.2611.0-adv` tag updates through the regular image pull. Other tags and source builds keep their settings.
+Enable **encryption** to encrypt new direct chats on the Matrix side. In these rooms Element may warn that the sender’s signature is unverified. For a separate VPS, the installer also offers **direct media**. The bridge then serves channel and supergroup files on demand. Point a separate media subdomain, such as `tm.example.org`, to the **Matrix server**. [Separate VPS setup](https://github.com/kryptonmourog/telegram-bridge-advanced-ansible/blob/main/README.md)
 
-Versions and changes: [Releases](https://github.com/kryptonmourog/matrix-instruction-and-configs/releases).
+**First login.** Open a direct chat with `@telegrambot:example.org` in Element, substituting your base domain. Send `login qr` and scan the QR code in Telegram. The bridge will create your rooms and spaces. Send `help` in the bot chat to list its commands, or `!tg settings` in a bridged room to see that room's settings. [Bridge commands and settings](https://github.com/kryptonmourog/telegram-bridge-advanced/blob/folder-spaces/docs/INSTALL.md)
 
-Video instruction (an old version of the script, from before v1.0.0 in the current version numbering):
-[https://www.youtube.com/watch?v=GGaM5asQGxE](https://www.youtube.com/watch?v=GGaM5asQGxE)
+## Manage and update the server
 
+| Task | Command | What it does |
+|---|---|---|
+| Open the control panel | `sudo matrix-up` | Shows service status and the log. Lets you add or remove an admin interface or the bridge. |
+| Update the server | `sudo matrix-up --update` | Updates the playbook and roles, then applies the existing `vars.yml`. Also updates a separate bridge managed by the installer. |
+| Update using the current installer | `sudo matrix-up --update --no-self-update` | Skips the installer's own update. By default it checks for a newer release first and switches automatically within the same major version. |
+| Change settings and reinstall | `sudo matrix-up --install` | Recreates `vars.yml` from the template. Saves the previous file and its manual edits alongside it as `vars.yml.bak-DATE`. |
 
-## Semi-manual installation guide using ansible-playbook [Russian language]
-My instruction:
-[https://docs.google.com/document/d/1Dox26X0Rt3AuAhWyyuIXTLwvM6RRhxVPvqRuELNR2ws](https://docs.google.com/document/d/1Dox26X0Rt3AuAhWyyuIXTLwvM6RRhxVPvqRuELNR2ws)
+**Already running Matrix?** If an older installation has no `matrix-up` command, run the download and install command above. When the script finds the existing playbook configuration, it opens the control panel in your terminal. You can switch a local upstream mautrix-telegram bridge to the fork and keep its database and login, or bring a manually installed VPS bridge using wsproxy under the panel's management. Removing a managed bridge leaves the Matrix rooms in place and gives you the option to keep the bridge database and sessions.
 
-Video instruction:
-[https://www.youtube.com/watch?v=l7BLIRAxqzs](https://www.youtube.com/watch?v=l7BLIRAxqzs)
+**What an update changes.** The `--update` command runs without prompts. It uses the existing `vars.yml` and updates the playbook to the tested revision if the installed one is older. It can update individual playbook, proxy and bridge image settings. Installer release `v1.3.3` uses bridge image `v0.2611.0-adv.3` for new installations. Earlier pinned releases of the official `v0.2611.0-adv.N` image move to this version, keeping the database and sessions. The floating `v0.2611.0-adv` tag updates on pull. Source builds and custom images keep their settings. [Release history](https://github.com/kryptonmourog/matrix-instruction-and-configs/releases)
 
-## Where to find everything
-Configs:
-- In this repository, in the `configs` folder
+## Files and troubleshooting
 
-Scripts:
-- In this repository, in the `scripts` folder
+| Location | Contents |
+|---|---|
+| `/etc/matrix_up/matrix.env` | Setup answers and generated secrets for reinstalls. The installer migrates the old `.env` from its script directory and imports missing values from an existing playbook configuration. The admin password is kept out of this file. |
+| `inventory/host_vars/<Matrix hostname>/vars.yml` in the playbook directory | Service settings. The installer prints the full path when it finishes. |
+| `/var/log/matrix_up.log` | Detailed step output in the interactive gum interface. On failure the terminal shows the last few lines. In `--plain` mode step output goes to the terminal. |
 
-## License
-GNU GPL v3.0, see [LICENSE](LICENSE). Part of the Xray JS scripts is adapted from [3X-UI](https://github.com/MHSanaei/3x-ui) (GPL-3.0).
+<details>
+<summary>The bridge reports <code>Failed to verify with recovery key</code> after reinstallation</summary>
+
+This can happen when the Matrix server still holds the bot's cross-signing keys from a previous bridge database. During local installation the script tries to replace the old key automatically. On a separate VPS, stop the bridge, back up its database, set the value of the `recovery_key` entry in the `kv_store` table to `overwrite`, then start the bridge again.
+
+</details>
+
+## Project resources
+
+- [Installation script](scripts/matrix_up.sh) and [configuration templates](configs/).
+- [Ansible installation guide](https://docs.google.com/document/d/1Dox26X0Rt3AuAhWyyuIXTLwvM6RRhxVPvqRuELNR2ws) and [video walkthrough](https://www.youtube.com/watch?v=l7BLIRAxqzs), both in Russian.
+- [Script installation video](https://www.youtube.com/watch?v=GGaM5asQGxE) in Russian, recorded before v1.0.0.
+
+This project uses the [GNU GPL v3.0](LICENSE). Parts of the Xray JavaScript code are adapted from [3X-UI](https://github.com/MHSanaei/3x-ui).
