@@ -434,7 +434,7 @@ esac""")
         self.assertEqual(self.inventory.read_text(), original)
         self.assertFalse((self.config / 'ansible.calls').exists())
 
-    def test_remote_reinstall_keeps_custom_inventory(self):
+    def prepare_remote_reinstall(self):
         self.prepare_reinstall()
         with self.inventory.open('a') as f:
             f.write('telegram_bridge_language: en\ntelegram_bridge_image: local/testing:custom\n')
@@ -455,6 +455,11 @@ case "$*" in *telegram-advanced/site.yml*)
     mkdir -p /opt/matrix-telegram-wsproxy
     echo fixture > /opt/matrix-telegram-wsproxy/registration.yaml;;
 esac''')
+        return hosts
+
+    def test_remote_reinstall_keeps_custom_inventory(self):
+        hosts = self.prepare_remote_reinstall()
+        self.stub('apt-get', '''case "$*" in *docker-compose*) exit 1;; esac''')
         self.run_reinstall()
         self.see('Установка завершена!', 'EXIT=0')
         self.assertEqual(self.hosts.read_bytes(), hosts)
@@ -463,6 +468,42 @@ esac''')
         self.assertEqual(settings['telegram_api_id'], 12345)
         self.assertEqual(settings['telegram_bridge_language'], 'en')
         self.assertEqual(settings['telegram_bridge_image'], 'local/testing:custom')
+
+    def mock_missing_compose(self, engine, package):
+        self.prepare_remote_reinstall()
+        self.stub('docker', '''if [ "$*" = "compose version" ]; then
+    test -f /etc/matrix_up/compose-installed
+fi''')
+        self.stub('dpkg-query', f'''if [ "$3" = "{engine}" ]; then printf 'install ok installed'; else exit 1; fi''')
+        self.stub('apt-get', f'''case "$*" in
+    *docker-compose*) test "$*" = "install -y --no-remove {package}" && touch /etc/matrix_up/compose-installed;;
+esac''')
+
+    def test_remote_bridge_installs_ubuntu_compose(self):
+        self.mock_missing_compose('docker.io', 'docker-compose-v2')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertTrue((self.config / 'compose-installed').exists())
+
+    def test_remote_bridge_installs_docker_ce_compose(self):
+        self.mock_missing_compose('docker-ce-cli', 'docker-compose-plugin')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertTrue((self.config / 'compose-installed').exists())
+
+    def test_remote_bridge_checks_compose_before_running_playbook(self):
+        self.mock_missing_compose('docker.io', 'docker-compose-v2')
+        self.stub('apt-get', 'exit 0')
+        self.run_reinstall()
+        self.see('не удалось установить Docker Compose', 'EXIT=1')
+        self.assertNotIn('telegram-advanced/site.yml', (self.config / 'ansible.calls').read_text())
+
+    def test_remote_bridge_with_unmanaged_docker_and_missing_compose(self):
+        self.mock_missing_compose('unmanaged', '')
+        self.run_reinstall()
+        self.see('Установите плагин для своего Docker', 'EXIT=1')
+        self.assertFalse((self.config / 'compose-installed').exists())
+        self.assertNotIn('telegram-advanced/site.yml', (self.config / 'ansible.calls').read_text())
 
     def test_unreadable_secret_stops_reinstall(self):
         self.prepare_reinstall()

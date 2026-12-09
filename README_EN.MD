@@ -54,6 +54,8 @@ The bridge maps Telegram folders to Matrix spaces and carries over archived chat
 | Matrix server | The server can reach Telegram | The playbook runs the fork's image locally. If you enable Xray in the installer, the bridge uses its SOCKS5 proxy. |
 | Separate VPS | Another server has access to Telegram | Enter the VPS address and SSH port. The installer shows its public SSH key. Add it for the root account on the VPS manually or use the password login offered by the installer. The bridge connects back to Matrix through wsproxy, so the VPS needs no inbound port for bridge traffic. |
 
+The separate VPS setup requires Docker Compose on the Matrix server. The installer adds the missing Compose plugin for Ubuntu’s Docker packages or Docker CE. If you installed Docker manually, check that `docker compose version` works.
+
 Enable **encryption** to encrypt new direct chats on the Matrix side. In these rooms Element may warn that the sender’s signature is unverified. For a separate VPS, the installer also offers **direct media**. The bridge then serves channel and supergroup files on demand. Point a separate media subdomain, such as `tm.example.org`, to the **Matrix server**. [Separate VPS setup](https://github.com/kryptonmourog/telegram-bridge-advanced-ansible/blob/main/README.md)
 
 **First login.** Open a direct chat with `@telegrambot:example.org` in Element, substituting your base domain. Send `login qr` and scan the QR code in Telegram. The bridge will create your rooms and spaces. Send `help` in the bot chat to list its commands, or `!tg settings` in a bridged room to see that room's settings. [Bridge commands and settings](https://github.com/kryptonmourog/telegram-bridge-advanced/blob/folder-spaces/docs/INSTALL.md)

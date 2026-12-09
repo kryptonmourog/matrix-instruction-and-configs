@@ -2667,6 +2667,19 @@ bridge_fetch_role() {
 }
 
 bridge_run_site() {
+    if ! docker compose version > /dev/null 2>&1; then
+        local package
+        if [ "$(dpkg-query -W -f='${Status}' docker-ce-cli 2> /dev/null)" = "install ok installed" ]; then
+            package=docker-compose-plugin
+        elif [ "$(dpkg-query -W -f='${Status}' docker.io 2> /dev/null)" = "install ok installed" ]; then
+            package=docker-compose-v2
+        else
+            die "Для удалённого моста нужен Docker Compose на сервере Matrix. Установите плагин для своего Docker и проверьте docker compose version"
+        fi
+        if ! apt-get install -y --no-remove "$package" || ! docker compose version > /dev/null; then
+            die "не удалось установить Docker Compose на сервере Matrix из пакета $package"
+        fi
+    fi
     run_with_retry "ansible-playbook -i inventory/hosts $BRIDGE_ROLE_DIR/site.yml" 3 \
         || die "установка моста не удалась. Повторить вручную: cd $REPO_DIR && sudo ansible-playbook -i inventory/hosts $BRIDGE_ROLE_DIR/site.yml"
 }
