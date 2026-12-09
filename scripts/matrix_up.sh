@@ -1414,7 +1414,6 @@ text = placeholder.sub(lambda m: values[m.group(1)], text)
 address_fields = {
     "KETESA_HOSTNAME": "matrix_ketesa_hostname",
     "KETESA_PATH_PREFIX": "matrix_ketesa_path_prefix",
-    "ELEMENT_WEB_PATH_PREFIX": "matrix_client_element_path_prefix",
 }
 if element_admin != "true":
     address_fields["DOMAIN_ADMIN_PANEL"] = "matrix_element_admin_hostname"
@@ -2959,7 +2958,6 @@ apply_web_address() (
                 matrix_ketesa_hostname) env_set KETESA_HOSTNAME "$2" ;;
                 matrix_ketesa_path_prefix) env_set KETESA_PATH_PREFIX "$2" ;;
                 matrix_client_element_hostname) env_set DOMAIN_WEB_CLIENT "$2" ;;
-                matrix_client_element_path_prefix) env_set ELEMENT_WEB_PATH_PREFIX "$2" ;;
                 matrix_element_admin_hostname) env_set DOMAIN_ADMIN_PANEL "$2" ;;
             esac
             shift 2
@@ -3008,7 +3006,7 @@ panel_web_addresses() {
         ui_invalid "Введите доменное имя, например ketesa.example.org."
     done
     path=/
-    if [ "$service" != element_admin ]; then
+    if [ "$service" = ketesa ]; then
         path="$old_path"
         while true; do
             path="$(prompt_value "Путь $choice (например / или /admin)" "$path")" || rc=$?
@@ -3039,7 +3037,11 @@ panel_web_addresses() {
             return 0
         fi
     done
-    ui_table "Новый адрес $choice" "$url"
+    if [ "$service" = client_element ] && [ -n "$old_path" ] && [ "$old_path" != / ]; then
+        ui_table "Текущий путь $choice" "$old_path" "Новый адрес $choice" "$url"
+    else
+        ui_table "Новый адрес $choice" "$url"
+    fi
     if [ "$active" = true ]; then
         question="Применить адрес? Плейбук обновит настройки и перезапустит сервисы Matrix."
     else

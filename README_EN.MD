@@ -62,7 +62,7 @@ Enable **encryption** to encrypt new direct chats on the Matrix side. In these r
 
 To move Ketesa to `https://ketesa.example.org/`, point the subdomain at the server. In `sudo matrix-up`, open **Адреса веб-интерфейсов → Ketesa** (Web interface addresses → Ketesa). Enter `ketesa.example.org` and the path `/`. Review the URL and confirm. The panel saves the settings and runs the playbook. If Ketesa is disabled, the panel saves the address for the next time you enable it.
 
-The same menu lets you change the domain and path for Element Web or the domain for Element Admin. The playbook serves Element Admin at the root path (`/`). The panel reads the current values from `vars.yml` and the installed roles and makes a backup before editing the file.
+For Element Web and Element Admin, this menu asks only for the domain. If Element Web already runs under a subpath, the panel shows the current path and the new address at the domain root (`/`). The move takes effect when you confirm. The panel backs up `vars.yml` before editing it.
 
 | Task | Command | What it does |
 |---|---|---|
