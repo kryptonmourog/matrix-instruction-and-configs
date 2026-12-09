@@ -73,6 +73,7 @@ COMMAND_NAMES=(matrix-up matrix_up)
 BIN_DIR="/usr/local/bin"
 # Параметры и секреты установки (раньше лежали в .env рядом со скриптом)
 CONFIG_DIR="/etc/matrix_up"
+FIREWALL_PROFILE="/etc/ufw/applications.d/matrix-up"
 # Не в PATH, чтобы не мешать gum, который мог быть установлен отдельно
 GUM_DIR="$INSTALL_DIR/gum-${GUM_VERSION}"
 LOG_FILE="/var/log/matrix_up.log"
@@ -1439,32 +1440,110 @@ detect_ssh_ports() {
     } | grep -xE '[0-9]{1,5}' | awk '$1 >= 1 && $1 <= 65535' | sort -un
 }
 
-# Сопоставляем опубликованный порт до DNAT, в том числе если порт контейнера отличается.
-render_forward_firewall() {
+# Панель и правила пересылки пакетов читают один профиль.
+firewall_profile() {
     python3 - "$@" <<'PYRULES'
 import configparser
 import re
 import sys
 from pathlib import Path
 
-profile, *interfaces = sys.argv[1:]
-if not interfaces or any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", dev) for dev in interfaces):
-    sys.exit("Укажи внешние интерфейсы в /etc/matrix_up/firewall-interfaces, по одному в строке.")
+action, profile, *args = sys.argv[1:]
 config = configparser.ConfigParser(interpolation=None)
-config.read_string(Path(profile).read_text())
+source = Path(profile).read_text()
+try:
+    config.read_string(source)
+    groups = config["Matrix-Public"]["ports"].split("|")
+except (configparser.Error, KeyError) as err:
+    sys.exit(f"Проверь профиль Matrix-Public: {err}")
+
+def port_list(value):
+    items = []
+    for field in value.split(","):
+        item = field.strip().replace("-", ":")
+        if not re.fullmatch(r"[1-9][0-9]{0,4}(?::[1-9][0-9]{0,4})?", item):
+            sys.exit(f"Некорректный порт: {field or 'пустое значение'}. Пример: 443, 30000:30020")
+        limits = list(map(int, item.split(":")))
+        if max(limits) > 65535 or (len(limits) == 2 and limits[0] >= limits[1]):
+            sys.exit(f"Некорректный диапазон или порт: {item}. Допустимы 1–65535, начало диапазона меньше конца.")
+        items.append(item)
+    return items
+
 ports = {"tcp": [], "udp": []}
-for group in config["Matrix-Public"]["ports"].split("|"):
+for group in groups:
     numbers, _, proto = group.strip().partition("/")
     if proto not in ports:
         sys.exit(f"Укажи протокол tcp или udp в профиле Matrix-Public: {group}")
-    for item in numbers.split(","):
-        if not re.fullmatch(r"[1-9][0-9]{0,4}(?::[1-9][0-9]{0,4})?", item):
-            sys.exit(f"Некорректный порт в Matrix-Public: {item}")
-        limits = list(map(int, item.split(":")))
-        if not limits[0] <= limits[-1] <= 65535:
-            sys.exit(f"Некорректный диапазон в Matrix-Public: {item}")
-        ports[proto].append(item.replace(":", "-"))
+    ports[proto].extend(port_list(numbers))
 
+if action == "show":
+    for items in ports.values():
+        print(",".join(items) or "-")
+    sys.exit()
+
+if action == "edit":
+    proto, value = args
+    items = port_list(value) if value.strip() not in ("", "-") else []
+    # Сохраняем группы портов UFW для второго протокола. В правиле xt_multiport доступно 15 мест.
+    groups = [g for g in groups if not g.strip().endswith("/" + proto)]
+    batch = []
+    slots = 0
+    for item in items:
+        cost = 1 + item.count(":")
+        if slots + cost > 15:
+            groups.append(",".join(batch) + "/" + proto)
+            batch, slots = [], 0
+        batch.append(item)
+        slots += cost
+    if batch:
+        groups.append(",".join(batch) + "/" + proto)
+    if not groups:
+        sys.exit("В профиле UFW нужен хотя бы один порт TCP или UDP.")
+    updated = "|".join(groups)
+    if len(updated) > 1024:
+        sys.exit("Поле ports профиля UFW ограничено 1024 символами.")
+
+    # Заменяем выбранный параметр, сохраняя остальные разделы, комментарии и ключи.
+    lines = source.splitlines(keepends=True)
+    in_section = False
+    option_indent = None
+    editing_ports = False
+    insert_at = None
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if option_indent is not None and indent > option_indent:
+            if editing_ports:
+                lines[i] = ""
+            continue
+        editing_ports = False
+        section = config.SECTCRE.match(stripped)
+        if section:
+            in_section = section["header"] == "Matrix-Public"
+            if in_section:
+                insert_at = i + 1
+            option_indent = None
+        else:
+            option_indent = indent
+            if in_section and re.match(r"ports\s*[:=]", stripped, re.I):
+                editing_ports = True
+                insert_at = None
+                lines[i] = line[:indent] + "ports=" + updated + "\n"
+    if insert_at is not None:  # порты унаследованы из раздела [DEFAULT]
+        lines.insert(insert_at, "ports=" + updated + "\n")
+    check = configparser.ConfigParser(interpolation=None)
+    result = "".join(lines)
+    check.read_string(result)
+    if check["Matrix-Public"]["ports"] != updated:
+        sys.exit("Не удалось заменить поле ports в профиле Matrix-Public.")
+    sys.stdout.write(result)
+    sys.exit()
+
+interfaces = args
+if not interfaces or any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", dev) for dev in interfaces):
+    sys.exit("Укажи внешние интерфейсы в /etc/matrix_up/firewall-interfaces, по одному в строке.")
 devices = ", ".join(f'"{dev}"' for dev in interfaces)
 print("add table inet matrix_up")
 print("flush table inet matrix_up")
@@ -1476,7 +1555,8 @@ print("  }")
 print("  chain public_ports {")
 for proto, items in ports.items():
     if items:
-        print(f"    meta l4proto {proto} ct original proto-dst {{ {', '.join(items)} }} return")
+        ranges = ", ".join(item.replace(":", "-") for item in items)
+        print(f"    meta l4proto {proto} ct original proto-dst {{ {ranges} }} return")
 print("    counter drop")
 print("  }")
 print("}")
@@ -1484,7 +1564,8 @@ PYRULES
 }
 
 setup_firewall() {
-    local ssh_ports port dev lock_fd profile=/etc/ufw/applications.d/matrix-up
+    local ssh_ports port dev lock_fd profile="$FIREWALL_PROFILE"
+    local candidate="${1:-$profile}" original="${2:-}"
     local rules="$CONFIG_DIR/docker-firewall.nft" dropin=/etc/systemd/system/docker.service.d
     local interfaces=()
     install -d -m 700 "$CONFIG_DIR"
@@ -1494,12 +1575,10 @@ setup_firewall() {
     if ! command -v nft >/dev/null || ! command -v ufw >/dev/null; then
         apt-get install -y nftables ufw
     fi
-    if [ ! -e "$profile" ]; then
-        default_firewall_profile > "$WORK_DIR/matrix-up.profile"
-        install -m 644 "$WORK_DIR/matrix-up.profile" "$profile.new"
-        mv -fT "$profile.new" "$profile"
+    if [ -z "$original" ] && [ ! -e "$profile" ]; then
+        candidate="$WORK_DIR/matrix-up.profile"
+        default_firewall_profile > "$candidate"
     fi
-    ufw app info Matrix-Public >/dev/null
     if [ -f "$CONFIG_DIR/firewall-interfaces" ]; then
         mapfile -t interfaces < "$CONFIG_DIR/firewall-interfaces"
     else
@@ -1507,11 +1586,29 @@ setup_firewall() {
         routes="$(ip -4 route show default && ip -6 route show default)"
         mapfile -t interfaces < <(awk '{for (i=1; i<NF; i++) if ($i=="dev") print $(i+1)}' <<< "$routes" | sort -u)
     fi
-    render_forward_firewall "$profile" "${interfaces[@]}" > "$WORK_DIR/docker-firewall.nft"
+    firewall_profile nft "$candidate" "${interfaces[@]}" > "$WORK_DIR/docker-firewall.nft"
     for dev in "${interfaces[@]}"; do
         ip link show dev "$dev" >/dev/null || die "не найден внешний интерфейс $dev"
     done
     nft --check -f "$WORK_DIR/docker-firewall.nft"
+    if [ -n "$original" ] && { [ -e "$profile" ] || [ -e "$original" ]; }; then
+        cmp -s "$profile" "$original" || die "профиль изменился после открытия панели. Открой «Публичные порты» заново."
+    fi
+    if ! cmp -s "$candidate" "$profile"; then
+        install -m 644 "$candidate" "$profile.new"
+        mv -fT "$profile.new" "$profile"
+    fi
+    if ! ufw app info Matrix-Public >/dev/null; then
+        if [ -n "$original" ]; then
+            if [ -f "$original" ]; then
+                install -m 644 "$original" "$profile.new"
+                mv -fT "$profile.new" "$profile"
+            else
+                rm -f -- "$profile"
+            fi
+        fi
+        die "UFW не смог прочитать профиль Matrix-Public"
+    fi
     ssh_ports="$(detect_ssh_ports || true)"
     [ -n "$ssh_ports" ] || ssh_ports=22
     for port in $ssh_ports; do
@@ -1541,6 +1638,12 @@ EOF
     nft -f "$rules"
     exec {lock_fd}>&-
     note "Публичные порты: профиль UFW Matrix-Public. Внешние интерфейсы: ${interfaces[*]}"
+}
+
+apply_public_ports() {
+    local NEED_XRAY=no
+    if systemctl is-active --quiet xray.service; then NEED_XRAY=yes; fi
+    setup_firewall "$@"
 }
 
 # ---------- шаг 7: установка плейбука и админ ----------
@@ -2575,6 +2678,57 @@ panel_status() {
         "Скрипт" "$RELEASE_TAG"
 }
 
+panel_public_ports() {
+    local original="$WORK_DIR/firewall-original" draft="$WORK_DIR/firewall-draft"
+    local status choice proto current value rc listed message=""
+    local fields=()
+    if [ -e "$FIREWALL_PROFILE" ]; then
+        cp -- "$FIREWALL_PROFILE" "$original"
+        cp -- "$original" "$draft"
+        status="Сохранённый профиль Matrix-Public"
+    else
+        rm -f -- "$original"
+        default_firewall_profile > "$draft"
+        status="Стандартный список. Применение включит UFW и фильтр контейнеров"
+    fi
+    while true; do
+        if ! listed="$(firewall_profile show "$draft" 2>&1)"; then
+            PANEL_MSG="$FIREWALL_PROFILE: $listed"
+            return 0
+        fi
+        mapfile -t fields <<< "$listed"
+        ui_clear
+        ui_banner "Публичные порты" "$status"
+        ui_table TCP "${fields[0]}" UDP "${fields[1]}"
+        [ -z "$message" ] || ui_invalid "$message"
+        message=""
+        rc=0
+        choice="$(ui_menu "Что сделать с портами?" "Изменить TCP" "Изменить UDP" "Применить" "Назад")" || rc=$?
+        if [ "$rc" = "$BACK" ] || [ "$choice" = "Назад" ]; then return 0; fi
+        [ "$rc" -eq 0 ] || exit "$rc"
+        case "$choice" in
+            "Изменить TCP") proto=tcp; current="${fields[0]}" ;;
+            "Изменить UDP") proto=udp; current="${fields[1]}" ;;
+            "Применить")
+                STEP_NO=0
+                STEP_TOTAL=1
+                STEP_HINT=""
+                run_step "Применение публичных портов" apply_public_ports "$draft" "$original"
+                PANEL_MSG="Профиль Matrix-Public применён к UFW и трафику контейнеров"
+                return 0
+                ;;
+        esac
+        value="$(prompt_value "${proto^^}: порты через запятую, диапазон 30000:30020, прочерк для пустого списка" "$current")" || rc=$?
+        [ "$rc" != "$BACK" ] || continue
+        [ "$rc" -eq 0 ] || exit "$rc"
+        [ "$value" != "$current" ] || continue
+        if message="$(firewall_profile edit "$draft" "$proto" "$value" 2>&1 > "$draft.new")"; then
+            mv -fT "$draft.new" "$draft"
+            status="Черновик • «Применить» сохранит список, «Назад» отменит правки"
+        fi
+    done
+}
+
 panel_log() {
     local log="/var/log/matrix_up.log"
     if [ ! -s "$log" ]; then
@@ -2732,6 +2886,7 @@ run_panel() {
         choice="$(ui_menu "Что сделать?" \
             "Обновить состояние" \
             "Обновить Matrix" \
+            "Публичные порты" \
             "$ketesa_item" \
             "$element_admin_item" \
             "${bridge_items[@]}" \
@@ -2744,6 +2899,7 @@ run_panel() {
             *"админку Ketesa") panel_toggle ketesa ;;
             *"админку Element Admin") panel_toggle element_admin ;;
             "Обновить Matrix") panel_exec --update ;;
+            "Публичные порты") panel_public_ports ;;
             "Установить мост Telegram") panel_bridge_install new ;;
             "Подключить мост Telegram к matrix-up") panel_bridge_install adopt ;;
             "Перевести мост Telegram на telegram-bridge-advanced") panel_bridge_install upgrade ;;
@@ -2873,7 +3029,7 @@ run_update() {
     STEP_HINT=""
 
     if [ ! -f /etc/systemd/system/docker.service.d/matrix-up-firewall.conf ]; then
-        note "Для перехода на фильтрацию портов Docker проверь публичные порты сервера и запусти sudo matrix-up --firewall."
+        note "Для перехода на фильтрацию портов Docker открой «Публичные порты» в sudo matrix-up, проверь список и выбери «Применить»."
     fi
     ui_section "Обновление завершено!"
     ui_table \
@@ -2895,9 +3051,7 @@ if [ "$MODE" = auto ]; then
 fi
 
 if [ "$MODE" = firewall ]; then
-    NEED_XRAY=no
-    if systemctl is-active --quiet xray.service; then NEED_XRAY=yes; fi
-    setup_firewall
+    apply_public_ports "$FIREWALL_PROFILE"
     exit 0
 fi
 
