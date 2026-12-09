@@ -21,7 +21,7 @@ RAW_BASE="${RAW_ROOT}/${RELEASE_TAG}"
 PLAYBOOK_REPO="https://github.com/spantaleev/matrix-docker-ansible-deploy.git"
 # У плейбука нет git-тегов, поэтому он фиксируется по коммиту, на котором проверен этот релиз.
 # PLAYBOOK_VERSION должна совпадать с matrix_playbook_migration_validated_version в configs/vars.yml.
-PLAYBOOK_COMMIT="53bf00e192e971b72bb62c0d28f0d5599eb97cae"
+PLAYBOOK_COMMIT="3c1f8ab89e77fdc70a73d32fe87fb2897d16a4a0"
 PLAYBOOK_VERSION="v2026.05.18.0"
 PROXY_PORT=10809
 DOCKER_BRIDGE_IP="172.17.0.1"
