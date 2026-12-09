@@ -18,12 +18,28 @@
 2. **Download and run the installer** in a terminal on the Matrix server. On a fresh installation it upgrades system packages, creates a 4 GiB swap file if one is missing, installs Docker and Ansible, and enables UFW with rules for SSH and the Matrix services.
 
    ```bash
-   curl -fL -o matrix_up.sh https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.3.3/scripts/matrix_up.sh && sudo bash matrix_up.sh
+   curl -fL -o matrix_up.sh https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.4.0/scripts/matrix_up.sh && sudo bash matrix_up.sh
    ```
 
 3. **Choose your settings.** The prompts are in Russian. The installer suggests subdomains and asks for a Let's Encrypt contact email and a Matrix admin account. Press Enter at the password prompt to generate a password. Both admin interfaces are optional and can run together. Ketesa manages users, rooms and media at `https://mat.example.org/synapse-admin/`. Element Admin opens on its own subdomain. If you need Xray for outbound connections, have a `vless://` link ready. You can add Telegram later.
 
 4. **Review the settings and sign in to Element.** You can edit any field on the review screen before installation starts. Press Esc during setup to go back one question. For plain text, add `--plain` and enter `<` to go back. Once installation finishes, the script prints the Element Web address and the credentials for the admin account it created.
+
+## Public ports
+
+The installer uses the `Matrix-Public` UFW profile for inbound connections to the host. An nftables rule uses the same list for new connections from public interfaces to Docker bridges, including IPv6. For a port mapping, the rule checks the published host port. SSH gets a separate UFW rule for its detected listening port.
+
+| Service | TCP | UDP |
+|---|---|---|
+| Web and Matrix federation | 80, 443, 8448 | 443, 8448 |
+| Coturn | 3478, 5349 | 3478, 5349, 49152–49652 |
+| LiveKit for Element Call | 5350, 7881 | 3479, 7882, 30000–30020 |
+
+If your provider has an inbound firewall, allow the ports you need from the table and your SSH port there. To change public ports, edit `ports` in `/etc/ufw/applications.d/matrix-up` and run `sudo matrix-up --firewall`. A separate `ufw allow` or `ufw deny` rule applies to the host. The profile controls the container port list. Inspect the profile with `sudo ufw app info Matrix-Public` and the active container filter with `sudo nft list table inet matrix_up`.
+
+**Upgrading an existing server.** Fresh installations apply the profile automatically. On an existing server, update the installer and review published ports with `sudo docker ps --format 'table {{.Names}}\t{{.Ports}}'`. If you use custom ports, create the initial profile with `matrix-up --print-firewall-profile | sudo tee /etc/ufw/applications.d/matrix-up` and edit it before applying it for the first time. Then run `sudo matrix-up --firewall`. This enables UFW and preserves existing host rules. Older installations may still have a rule for `7880/tcp`. Review these exceptions with `sudo ufw status numbered`.
+
+By default the script selects the interfaces on the IPv4 and IPv6 default routes. If another interface receives public traffic, list **all** public interfaces in `/etc/matrix_up/firewall-interfaces`, one per line, and reapply the profile. Docker loads the filter before each start. On hosts with other Linux bridges, the filter also applies to inbound TCP/UDP traffic from the selected interfaces to those bridges.
 
 ## Use Telegram in Element
 

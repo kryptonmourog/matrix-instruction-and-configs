@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-RELEASE_TAG="v1.3.3"
+RELEASE_TAG="v1.4.0"
 PROJECT_URL="https://github.com/kryptonmourog/matrix-instruction-and-configs"
 RAW_ROOT="https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags"
 RAW_BASE="${RAW_ROOT}/${RELEASE_TAG}"
@@ -408,6 +408,15 @@ run_step() {
     STEP_TITLE=""
 }
 
+default_firewall_profile() {
+    cat <<'PROFILE'
+[Matrix-Public]
+title=Matrix public services
+description=Web, federation, Coturn and LiveKit
+ports=80,443,3478,5349,5350,7881,8448/tcp|443,3478,3479,5349,7882,8448,30000:30020,49152:49652/udp
+PROFILE
+}
+
 usage() {
     cat <<EOF
 Использование (после первого запуска скрипт доступен как команда matrix-up или matrix_up):
@@ -418,6 +427,8 @@ usage() {
   sudo matrix-up --update        обновление установленного сервера до версии плейбука из релиза ${RELEASE_TAG}:
                                  ничего не спрашивает, vars.yml не пересоздаёт.
                                  Сначала сам переходит на последний релиз скрипта ${RELEASE_TAG%%.*}.x, если он вышел
+  matrix-up --print-firewall-profile   показать стандартный профиль портов Matrix в формате UFW
+  sudo matrix-up --firewall      применить публичные порты Matrix к UFW и трафику контейнеров
   --no-self-update               вместе с --update: не обновлять скрипт, остаться на ${RELEASE_TAG}
   --plain                        обычный текстовый вывод без интерфейса gum
 EOF
@@ -428,6 +439,8 @@ SELF_UPDATE=yes
 for arg in "$@"; do
     case "$arg" in
         --install) MODE=install ;;
+        --firewall) MODE=firewall ;;
+        --print-firewall-profile) default_firewall_profile; exit 0 ;;
         --update) MODE=update ;;
         --no-self-update) SELF_UPDATE=no ;;
         --plain) UI_REQUEST=plain ;;
@@ -1426,23 +1439,108 @@ detect_ssh_ports() {
     } | grep -xE '[0-9]{1,5}' | awk '$1 >= 1 && $1 <= 65535' | sort -un
 }
 
+# Сопоставляем опубликованный порт до DNAT, в том числе если порт контейнера отличается.
+render_forward_firewall() {
+    python3 - "$@" <<'PYRULES'
+import configparser
+import re
+import sys
+from pathlib import Path
+
+profile, *interfaces = sys.argv[1:]
+if not interfaces or any(not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", dev) for dev in interfaces):
+    sys.exit("Укажи внешние интерфейсы в /etc/matrix_up/firewall-interfaces, по одному в строке.")
+config = configparser.ConfigParser(interpolation=None)
+config.read_string(Path(profile).read_text())
+ports = {"tcp": [], "udp": []}
+for group in config["Matrix-Public"]["ports"].split("|"):
+    numbers, _, proto = group.strip().partition("/")
+    if proto not in ports:
+        sys.exit(f"Укажи протокол tcp или udp в профиле Matrix-Public: {group}")
+    for item in numbers.split(","):
+        if not re.fullmatch(r"[1-9][0-9]{0,4}(?::[1-9][0-9]{0,4})?", item):
+            sys.exit(f"Некорректный порт в Matrix-Public: {item}")
+        limits = list(map(int, item.split(":")))
+        if not limits[0] <= limits[-1] <= 65535:
+            sys.exit(f"Некорректный диапазон в Matrix-Public: {item}")
+        ports[proto].append(item.replace(":", "-"))
+
+devices = ", ".join(f'"{dev}"' for dev in interfaces)
+print("add table inet matrix_up")
+print("flush table inet matrix_up")
+print("table inet matrix_up {")
+print("  chain incoming {")
+print("    type filter hook forward priority -10; policy accept;")
+print(f'    iifname {{ {devices} }} meta oifkind "bridge" ct state new ct direction original meta l4proto {{ tcp, udp }} jump public_ports')
+print("  }")
+print("  chain public_ports {")
+for proto, items in ports.items():
+    if items:
+        print(f"    meta l4proto {proto} ct original proto-dst {{ {', '.join(items)} }} return")
+print("    counter drop")
+print("  }")
+print("}")
+PYRULES
+}
+
 setup_firewall() {
-    local rule ssh_ports port
+    local ssh_ports port dev lock_fd profile=/etc/ufw/applications.d/matrix-up
+    local rules="$CONFIG_DIR/docker-firewall.nft" dropin=/etc/systemd/system/docker.service.d
+    local interfaces=()
+    install -d -m 700 "$CONFIG_DIR"
+    exec {lock_fd}>"$CONFIG_DIR/firewall.lock"
+    flock -x "$lock_fd"
+
+    if ! command -v nft >/dev/null || ! command -v ufw >/dev/null; then
+        apt-get install -y nftables ufw
+    fi
+    if [ ! -e "$profile" ]; then
+        default_firewall_profile > "$WORK_DIR/matrix-up.profile"
+        install -m 644 "$WORK_DIR/matrix-up.profile" "$profile.new"
+        mv -fT "$profile.new" "$profile"
+    fi
+    ufw app info Matrix-Public >/dev/null
+    if [ -f "$CONFIG_DIR/firewall-interfaces" ]; then
+        mapfile -t interfaces < "$CONFIG_DIR/firewall-interfaces"
+    else
+        local routes
+        routes="$(ip -4 route show default && ip -6 route show default)"
+        mapfile -t interfaces < <(awk '{for (i=1; i<NF; i++) if ($i=="dev") print $(i+1)}' <<< "$routes" | sort -u)
+    fi
+    render_forward_firewall "$profile" "${interfaces[@]}" > "$WORK_DIR/docker-firewall.nft"
+    for dev in "${interfaces[@]}"; do
+        ip link show dev "$dev" >/dev/null || die "не найден внешний интерфейс $dev"
+    done
+    nft --check -f "$WORK_DIR/docker-firewall.nft"
     ssh_ports="$(detect_ssh_ports || true)"
     [ -n "$ssh_ports" ] || ssh_ports=22
     for port in $ssh_ports; do
         ufw allow "$port/tcp"
     done
     note "SSH: открыт порт $(printf '%s\n' "$ssh_ports" | paste -sd, -)"
-    for rule in 80/tcp 443/tcp 3478/tcp 3478/udp 5349/tcp 5349/udp \
-                7880/tcp 7881/tcp 7882/udp 8448/tcp 49152:49652/udp; do
-        ufw allow "$rule"
-    done
+    ufw app update Matrix-Public
+    ufw allow Matrix-Public
     if [ "$NEED_XRAY" = yes ]; then
         ufw allow from 172.16.0.0/12 to any port 10808 proto tcp
         ufw allow from 172.16.0.0/12 to any port "$PROXY_PORT" proto tcp
     fi
     ufw --force enable
+
+    # Загружаем правила до публикации портов Docker, в том числе при перезагрузке сервера.
+    install -m 600 "$WORK_DIR/docker-firewall.nft" "$rules.new"
+    mv -fT "$rules.new" "$rules"
+    install -d -m 755 "$dropin"
+    cat > "$dropin/matrix-up-firewall.conf.new" <<EOF
+[Unit]
+After=ufw.service nftables.service
+[Service]
+ExecStartPre=/usr/sbin/nft -f $rules
+EOF
+    mv -fT "$dropin/matrix-up-firewall.conf.new" "$dropin/matrix-up-firewall.conf"
+    systemctl daemon-reload
+    nft -f "$rules"
+    exec {lock_fd}>&-
+    note "Публичные порты: профиль UFW Matrix-Public. Внешние интерфейсы: ${interfaces[*]}"
 }
 
 # ---------- шаг 7: установка плейбука и админ ----------
@@ -2774,6 +2872,9 @@ run_update() {
     [ "$BRIDGE_KIND" != remote ] || bridge_update_steps
     STEP_HINT=""
 
+    if [ ! -f /etc/systemd/system/docker.service.d/matrix-up-firewall.conf ]; then
+        note "Для перехода на фильтрацию портов Docker проверь публичные порты сервера и запусти sudo matrix-up --firewall."
+    fi
     ui_section "Обновление завершено!"
     ui_table \
         "Плейбук" "$REPO_DIR" \
@@ -2791,6 +2892,13 @@ if [ "$MODE" = auto ]; then
     else
         MODE=install
     fi
+fi
+
+if [ "$MODE" = firewall ]; then
+    NEED_XRAY=no
+    if systemctl is-active --quiet xray.service; then NEED_XRAY=yes; fi
+    setup_firewall
+    exit 0
 fi
 
 if [ "$MODE" = update ]; then
