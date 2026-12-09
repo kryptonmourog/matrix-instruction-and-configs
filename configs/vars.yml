@@ -180,7 +180,8 @@ matrix_livekit_jwt_service_environment_variables_extension: |
 livekit_rtc_use_external_ip: true
 livekit_rtc_external_ip: "{{ your_ip }}"
 
-# Админка Ketesa (бывший synapse-admin от etke.cc), доступ: https://<домен Matrix>/synapse-admin/
+# По умолчанию Ketesa доступна на домене Matrix по пути /synapse-admin/.
+# Для отдельного домена задай matrix_ketesa_hostname и matrix_ketesa_path_prefix.
 # Включается и выключается в панели: sudo matrix-up
 matrix_ketesa_enabled: ${KETESA_ENABLED}
 # Админка Element Admin (на своём поддомене, нужен MAS). Включается и выключается в панели: sudo matrix-up

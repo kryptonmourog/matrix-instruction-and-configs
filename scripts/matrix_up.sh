@@ -723,6 +723,8 @@ ADMIN_PASS=""
 ADMIN_PASS_GENERATED=no
 NEED_XRAY=""
 VLESS_LINK=""
+# Значение задаёт ask_toggle, а field_value читает его по имени переменной.
+# shellcheck disable=SC2034
 KETESA_ENABLED=""
 ELEMENT_ADMIN_ENABLED=""
 DOMAIN_ADMIN_PANEL=""
@@ -941,7 +943,7 @@ ask_field() {
         DOMAIN) ask_domain ;;
         DOMAIN_MATRIX) ask DOMAIN_MATRIX "Поддомен для Matrix" is_domain normalize_domain "mat.$DOMAIN" ;;
         DOMAIN_WEB_CLIENT) ask DOMAIN_WEB_CLIENT "Поддомен для Element Web" is_domain normalize_domain "elem.$DOMAIN" ;;
-        KETESA_ENABLED) ask_toggle KETESA_ENABLED "Установить админку Ketesa (бывший synapse-admin)? Откроется на https://$DOMAIN_MATRIX/synapse-admin/" true ;;
+        KETESA_ENABLED) ask_toggle KETESA_ENABLED "Установить админку Ketesa (бывший synapse-admin)?" true ;;
         ELEMENT_ADMIN_ENABLED) ask_toggle ELEMENT_ADMIN_ENABLED "Установить админку Element Admin? Нужен отдельный поддомен" true ;;
         DOMAIN_ADMIN_PANEL)
             field_applicable DOMAIN_ADMIN_PANEL || return "$SKIP"
@@ -1680,16 +1682,150 @@ register_admin() {
     rm -f "$vars_file"
 }
 
+# Панель и сводка установки читают один inventory. Простые шаблоны подставляем
+# локально, без вызова плагинов поиска Ansible и подключения к узлу.
+declare -A SERVICE
+read_service_addresses() {
+    local config="$1" data key value unknown="адрес не определён (см. vars.yml)"
+    SERVICE=([matrix]="$unknown" [element]="$unknown" [ketesa]="$unknown" [element_admin]="$unknown")
+    if ! data="$(python3 - "$config" "$BRIDGE_ROLE_DIR" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+import yaml
+from jinja2 import StrictUndefined, TemplateError, meta
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+# В других полях inventory могут встречаться теги Ansible, например !vault.
+class InventoryLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    pass
+
+InventoryLoader.add_constructor(None, lambda loader, node: None)
+
+def read_vars(path):
+    with path.open(encoding="utf-8") as stream:
+        data = yaml.load(stream, Loader=InventoryLoader)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+try:
+    config = Path(sys.argv[1])
+    repo = config.parents[3]
+    roles = ("base", "client-element", "ketesa", "element-admin", "bridge-mautrix-telegram")
+    sources = [repo / "roles/custom" / ("matrix-" + role) / "defaults/main.yml" for role in roles]
+    bridge = repo / sys.argv[2]
+    sources += [bridge / "roles/telegram_bridge_remote/defaults/main.yml",
+                bridge / "group_vars/all.yml", repo / "group_vars/matrix_servers"]
+    values = {"inventory_hostname": config.parent.name}
+    for path in sources:
+        if path.is_file():
+            values.update(read_vars(path))
+    settings = read_vars(config)
+    values.update(settings)
+except (OSError, ValueError, yaml.YAMLError):
+    sys.exit(1)
+
+templates = ImmutableSandboxedEnvironment(undefined=StrictUndefined)
+templates.globals.clear()
+
+def boolean(value):
+    value = str(value).lower()
+    if value in ("true", "yes", "on", "1"):
+        return True
+    if value in ("false", "no", "off", "0"):
+        return False
+    raise ValueError
+
+templates.filters["bool"] = boolean
+
+def resolve(key, seen=()):
+    value = values.get(key)
+    if key in seen or not isinstance(value, (str, bool, int)):
+        raise ValueError
+    if isinstance(value, str) and any(mark in value for mark in ("{{", "{%", "{#")):
+        names = meta.find_undeclared_variables(templates.parse(value))
+        context = {name: resolve(name, (*seen, key)) for name in names if name in values}
+        value = templates.from_string(value).render(context)
+    return value
+
+def scalar(key):
+    value = str(resolve(key)).strip()
+    if not value or not value.isprintable():
+        raise ValueError
+    return value
+
+def web_url(service):
+    prefix = "matrix_" + service
+    if service == "ketesa":
+        protocol = "https" if boolean(scalar("matrix_playbook_ssl_enabled")) else "http"
+    else:
+        protocol = scalar(prefix + "_scheme")
+    host = scalar(prefix + "_hostname")
+    path = scalar(prefix + "_path_prefix")
+    if service == "element_admin" and path != "/":
+        return "плейбук поддерживает только путь /"
+    if protocol not in ("http", "https") or re.search(r"[\s/?#@]", host) or not path.startswith("/"):
+        raise ValueError
+    return f"{protocol}://{host}{path.rstrip('/')}/"
+
+def homeserver():
+    keys = ("matrix_synapse_public_baseurl", "matrix_homeserver_url")
+    key = next((name for name in keys if name in settings), None)
+    url = scalar(key or "matrix_homeserver_url")
+    if not re.fullmatch(r"https?://[^/\s@?#]+(?:/[^\s]*)?", url):
+        raise ValueError
+    return url
+
+render_errors = (ValueError, TemplateError, TypeError, ArithmeticError, RecursionError)
+
+def emit(key, get_value):
+    try:
+        print(key, get_value(), sep="\t")
+    except render_errors:
+        pass  # Если поле определить не удалось, всё равно показываем остальные сервисы.
+
+emit("server_name", lambda: scalar("matrix_server_fqn_matrix"))
+emit("domain", lambda: scalar("matrix_domain"))
+emit("matrix", homeserver)
+print("element_admin_has_hostname", str(settings.get("matrix_element_admin_hostname") not in (None, "")).lower(), sep="\t")
+emit("element_admin_hostname", lambda: scalar("matrix_element_admin_hostname"))
+emit("local_bot", lambda: "@" + scalar("matrix_bridge_mautrix_telegram_appservice_bot_username")
+     + ":" + scalar("matrix_bridge_mautrix_telegram_homeserver_domain"))
+emit("remote_bot", lambda: "@" + scalar("telegram_bridge_bot_username") + ":" + scalar("telegram_homeserver_domain"))
+for service, name in (("client_element", "element"), ("ketesa", "ketesa"), ("element_admin", "element_admin")):
+    key = f"matrix_{service}_enabled"
+    try:
+        active = boolean(scalar(key))
+    except render_errors:
+        continue
+    print(key, str(active).lower(), sep="\t")
+    if active:
+        emit(name, lambda: web_url(service))
+    else:
+        print(name, "выключен" if name == "element" else "не установлена", sep="\t")
+PY
+)"; then
+        warn "Не удалось прочитать адреса из $config. Проверьте YAML и пакеты python3-yaml и python3-jinja2."
+        return 0
+    fi
+    while IFS=$'\t' read -r key value; do
+        [ -z "$key" ] || SERVICE[$key]="$value"
+    done <<< "$data"
+}
+
 print_summary() {
     local config="$REPO_DIR/inventory/host_vars/$DOMAIN_MATRIX/vars.yml" pass_shown="$ADMIN_PASS"
     # Пароль, который не удалось применить, показывать нельзя: у существующего админа остался старый
     [ "$ADMIN_REGISTERED" = yes ] || pass_shown="не применён (см. предупреждение ниже)"
+    read_service_addresses "$config"
     ui_section "Установка завершена!"
     ui_table \
-        "Matrix (homeserver)" "https://$DOMAIN_MATRIX" \
-        "Element Web" "https://$DOMAIN_WEB_CLIENT" \
-        "Админка Ketesa" "$(if [ "$KETESA_ENABLED" = true ]; then echo "https://$DOMAIN_MATRIX/synapse-admin/"; else echo "не установлена"; fi)" \
-        "Админка Element Admin" "$(if [ "$ELEMENT_ADMIN_ENABLED" = true ]; then echo "https://$DOMAIN_ADMIN_PANEL"; else echo "не установлена"; fi)" \
+        "Matrix (homeserver)" "${SERVICE[matrix]}" \
+        "Element Web" "${SERVICE[element]}" \
+        "Админка Ketesa" "${SERVICE[ketesa]}" \
+        "Админка Element Admin" "${SERVICE[element_admin]}" \
         "Логин админа" "$ADMIN_NICK" \
         "Пароль админа" "$pass_shown" \
         "Xray" "$(if [ "$NEED_XRAY" = yes ]; then echo /usr/local/etc/xray/config.json; else echo "не используется"; fi)" \
@@ -2295,11 +2431,17 @@ apply_install_all() {
 }
 
 bridge_summary_text() {
+    local location bot
     case "$TG_BRIDGE" in
-        local) echo "на этом сервере: напишите «login qr» боту @telegrambot:$DOMAIN" ;;
-        remote) echo "на $TG_HOST: напишите «login qr» боту @telegrambot:$DOMAIN" ;;
-        *) echo "не установлен" ;;
+        local) location="на этом сервере" bot="${SERVICE[local_bot]:-}" ;;
+        remote) location="на $TG_HOST" bot="${SERVICE[remote_bot]:-}" ;;
+        *) echo "не установлен"; return ;;
     esac
+    if [ -n "$bot" ]; then
+        echo "$location. Напишите «login qr» боту $bot"
+    else
+        echo "$location. Адрес бота не определён (см. vars.yml)"
+    fi
 }
 
 # Значения для вопросов о мосте в панели: из файла параметров, иначе из vars.yml
@@ -2392,6 +2534,7 @@ panel_bridge_install() {
         STEP_HINT=""
         run_step "Проверка" bridge_verify
     fi
+    read_service_addresses "$PANEL_CONFIG"
     PANEL_MSG="Мост Telegram установлен: $(bridge_summary_text)"
 }
 
@@ -2650,28 +2793,17 @@ panel_status() {
     docker_state="$(systemctl is-active docker 2> /dev/null || true)"
     disk="$(df -h / | awk 'NR == 2 {print $3 " из " $2 " (" $5 ")"}')"
     repo="$(find_repo_dir)"
-    find_single_config
     bridge_detect "$PANEL_CONFIG"
-    local ketesa element_admin fqn
-    fqn="$(yaml_value "$PANEL_CONFIG" matrix_server_fqn_matrix)"
-    if [ "$(yaml_value "$PANEL_CONFIG" matrix_ketesa_enabled)" = true ]; then
-        ketesa="https://$fqn/synapse-admin/"
-    else
-        ketesa="не установлена"
-    fi
-    if [ "$(yaml_value "$PANEL_CONFIG" matrix_element_admin_enabled)" = true ]; then
-        element_admin="https://$(yaml_value "$PANEL_CONFIG" matrix_element_admin_hostname)"
-    else
-        element_admin="не установлена"
-    fi
     ui_section "Состояние"
     ui_table \
         "Сервисы Matrix" "работают: $active, с ошибкой: $failed" \
         "С ошибкой" "${failed_list:-нет}" \
         "Docker" "${docker_state:-неизвестно}" \
         "Xray" "${xray:-неизвестно}" \
-        "Ketesa" "$ketesa" \
-        "Element Admin" "$element_admin" \
+        "Matrix (homeserver)" "${SERVICE[matrix]}" \
+        "Element Web" "${SERVICE[element]}" \
+        "Ketesa" "${SERVICE[ketesa]}" \
+        "Element Admin" "${SERVICE[element_admin]}" \
         "Мост Telegram" "$(bridge_status_text)" \
         "Диск /" "$disk" \
         "Плейбук" "$repo ($(git -C "$repo" rev-parse --short HEAD 2> /dev/null || echo "?"))" \
@@ -2794,25 +2926,27 @@ panel_toggle() {
         ketesa) key=matrix_ketesa_enabled envkey=KETESA_ENABLED label="Ketesa" ;;
         element_admin) key=matrix_element_admin_enabled envkey=ELEMENT_ADMIN_ENABLED label="Element Admin" ;;
     esac
-    find_single_config
-    current="$(yaml_value "$PANEL_CONFIG" "$key")"
+    read_service_addresses "$PANEL_CONFIG"
+    current="${SERVICE[$key]:-}"
+    if [ -z "$current" ]; then
+        PANEL_MSG="Не удалось определить $key в $PANEL_CONFIG"
+        return 0
+    fi
     if [ "$current" = true ]; then
         new=false action="Удалить" process="удаление"
     else
         new=true action="Установить" process="установка"
     fi
 
-    if [ "$what" = element_admin ] && [ "$new" = true ]; then
-        hostname="$(yaml_value "$PANEL_CONFIG" matrix_element_admin_hostname)"
-        if [ -z "$hostname" ]; then
-            hostname="$(prompt_value "Поддомен для Element Admin (нужна DNS-запись на этот сервер)" "admin.$(yaml_value "$PANEL_CONFIG" matrix_domain)")" || rc=$?
-            [ "$rc" -ne "$BACK" ] || return 0
-            [ "$rc" -eq 0 ] || exit "$rc"
-            hostname="$(normalize_domain "$hostname")"
-            if ! is_domain "$hostname"; then
-                PANEL_MSG="Некорректный домен: $hostname"
-                return 0
-            fi
+    if [ "$what" = element_admin ] && [ "$new" = true ] && [ "${SERVICE[element_admin_has_hostname]}" = false ]; then
+        local domain="${SERVICE[domain]:-}"
+        hostname="$(prompt_value "Поддомен для Element Admin (нужна DNS-запись на этот сервер)" "${domain:+admin.$domain}")" || rc=$?
+        [ "$rc" -ne "$BACK" ] || return 0
+        [ "$rc" -eq 0 ] || exit "$rc"
+        hostname="$(normalize_domain "$hostname")"
+        if ! is_domain "$hostname"; then
+            PANEL_MSG="Некорректный домен: $hostname"
+            return 0
         fi
     fi
     rc=0
@@ -2825,7 +2959,10 @@ panel_toggle() {
     # Запоминаем выбор для переустановки
     if [ -s "$ENV_FILE" ]; then
         env_set "$envkey" "$new"
-        [ -z "$hostname" ] || env_set DOMAIN_ADMIN_PANEL "$hostname"
+        if [ "$what" = element_admin ] && [ "$new" = true ]; then
+            local saved_host="${hostname:-${SERVICE[element_admin_hostname]:-}}"
+            if is_domain "$saved_host"; then env_set DOMAIN_ADMIN_PANEL "$saved_host"; fi
+        fi
     fi
 
     REPO_DIR="$(find_repo_dir)"
@@ -2848,20 +2985,21 @@ panel_toggle() {
 # Подпись пункта меню по текущему состоянию
 admin_menu_label() {
     local key="$1" label="$2"
-    if [ "$(yaml_value "$PANEL_CONFIG" "$key")" = true ]; then
-        echo "Удалить админку $label"
-    else
-        echo "Установить админку $label"
-    fi
+    case "${SERVICE[$key]:-}" in
+        true) echo "Удалить админку $label" ;;
+        false) echo "Установить админку $label" ;;
+        *) echo "Проверить админку $label" ;;
+    esac
 }
 
 # Панель перерисовывается целиком при каждом показе меню: заголовок, состояние, сообщение, меню
 run_panel() {
-    local choice rc server_name ketesa_item element_admin_item bridge_items
-    server_name="$(sed -n 's/^matrix_server_fqn_matrix:[[:space:]]*"\{0,1\}\([^" #]*\).*/\1/p' "$(find_repo_dir)"/inventory/host_vars/*/vars.yml 2> /dev/null | head -1)"
+    local choice rc ketesa_item element_admin_item bridge_items
     while true; do
         ui_clear
-        ui_banner "Matrix · панель управления" "${server_name:-сервер Matrix} · версия скрипта: $RELEASE_TAG"
+        find_single_config
+        read_service_addresses "$PANEL_CONFIG"
+        ui_banner "Matrix · панель управления" "${SERVICE[server_name]:-сервер Matrix} · версия скрипта: $RELEASE_TAG"
         panel_status
         if [ -n "$PANEL_MSG" ]; then
             note "$PANEL_MSG"

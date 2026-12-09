@@ -21,7 +21,7 @@
    curl -fL -o matrix_up.sh https://raw.githubusercontent.com/kryptonmourog/matrix-instruction-and-configs/refs/tags/v1.4.0/scripts/matrix_up.sh && sudo bash matrix_up.sh
    ```
 
-3. **Choose your settings.** The prompts are in Russian. The installer suggests subdomains and asks for a Let's Encrypt contact email and a Matrix admin account. Press Enter at the password prompt to generate a password. Both admin interfaces are optional and can run together. Ketesa manages users, rooms and media at `https://mat.example.org/synapse-admin/`. Element Admin opens on its own subdomain. If you need Xray for outbound connections, have a `vless://` link ready. You can add Telegram later.
+3. **Choose your settings.** The prompts are in Russian. The installer suggests subdomains and asks for a Let's Encrypt contact email and a Matrix admin account. Press Enter at the password prompt to generate a password. Both admin interfaces are optional and can run together. By default, Ketesa opens at `/synapse-admin/` on the Matrix homeserver domain. Element Admin opens on its own subdomain. If you need Xray for outbound connections, have a `vless://` link ready. You can add Telegram later.
 
 4. **Review the settings and sign in to Element.** You can edit any field on the review screen before installation starts. Press Esc during setup to go back one question. For plain text, add `--plain` and enter `<` to go back. Once installation finishes, the script prints the Element Web address and the credentials for the admin account it created.
 
@@ -59,6 +59,15 @@ Enable **encryption** to encrypt new direct chats on the Matrix side. In these r
 **First login.** Open a direct chat with `@telegrambot:example.org` in Element, substituting your base domain. Send `login qr` and scan the QR code in Telegram. The bridge will create your rooms and spaces. Send `help` in the bot chat to list its commands, or `!tg settings` in a bridged room to see that room's settings. [Bridge commands and settings](https://github.com/kryptonmourog/telegram-bridge-advanced/blob/folder-spaces/docs/INSTALL.md)
 
 ## Manage and update the server
+
+To serve Ketesa at `https://ketesa.example.org/`, point the subdomain at the server and set both variables in `inventory/host_vars/<host>/vars.yml`. Changing only the hostname keeps the default path, `/synapse-admin/`.
+
+```yaml
+matrix_ketesa_hostname: ketesa.example.org
+matrix_ketesa_path_prefix: /
+```
+
+For Element Web, set `matrix_client_element_hostname` and `matrix_client_element_path_prefix`. For Element Admin, set `matrix_element_admin_hostname`. The pinned playbook supports only the root path (`/`) for Element Admin. Apply the changes with the playbook, then open `sudo matrix-up` or choose **Обновить состояние** (Refresh status) in the panel to reread the addresses from `vars.yml`.
 
 | Task | Command | What it does |
 |---|---|---|
