@@ -94,7 +94,7 @@ class PanelTest(unittest.TestCase):
                                 capture_output=True, text=True, check=check)
         return result.stdout
 
-    def start(self, *args, size=(120, 45)):
+    def start(self, *args, size=(120, 45), stdin_text=None):
         command = ['bwrap', '--unshare-all', '--die-with-parent', '--uid', '0', '--gid', '0',
                    '--clearenv', '--setenv', 'PATH', '/fixture-bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
                    '--setenv', 'HOME', '/root', '--setenv', 'TERM', 'xterm-256color',
@@ -118,7 +118,8 @@ class PanelTest(unittest.TestCase):
                     '--ro-bind', str(self.script), '/matrix_up.sh', '--chdir', '/root',
                     'bash', '/matrix_up.sh', *args]
         # Оставляем код завершения на экране после выхода Bash.
-        launch = "trap : INT; " + shlex.join(command) + '; printf "\\nEXIT=%d\\n" "$?"; exec sleep 120'
+        input_pipe = "" if stdin_text is None else "printf %s " + shlex.quote(stdin_text) + " | "
+        launch = "trap : INT; " + input_pipe + shlex.join(command) + '; printf "\\nEXIT=%d\\n" "$?"; exec sleep 120'
         self.tmux('new-session', '-d', '-x', str(size[0]), '-y', str(size[1]), '-s', 'panel', 'sh', '-c', launch)
 
     def screen(self):
@@ -247,16 +248,158 @@ class PanelTest(unittest.TestCase):
         self.see('Установка завершена!', 'https://element.ui.test/', 'https://ketesa.ui.test/admin/',
                  'Админка Element Admin: не установлена', 'EXIT=0')
         saved = self.inventory.read_text()
-        self.assertIn('matrix_server_fqn_element: "element.ui.test"', saved)
-        self.assertIn('matrix_element_admin_hostname: "admin.ui.test"', saved)
-        self.assertNotIn('/legacy', saved)
         values = yaml.safe_load(saved)
+        self.assertEqual(values['matrix_server_fqn_element'], 'fallback.ui.test')
+        self.assertEqual(values['matrix_client_element_hostname'], 'element.ui.test')
+        self.assertEqual(values['matrix_client_element_path_prefix'], '/old')
+        self.assertEqual(values['matrix_element_admin_hostname'], 'admin.ui.test')
+        self.assertNotIn('/legacy', saved)
         self.assertEqual(values['postgres_connection_password'], yaml.safe_load(original)['postgres_connection_password'])
         self.assertEqual(values['matrix_authentication_service_config_secrets_encryption'], MAS_KEY)
         self.assertEqual(self.hosts.read_bytes(), hosts)
         self.assertEqual(next(self.inventory.parent.glob('vars.yml.bak-*')).read_text(), original)
         pin = next(line.split('"')[1] for line in SCRIPT.read_text().splitlines() if line.startswith('PLAYBOOK_COMMIT='))
         self.assertIn('checkout -q ' + pin, (self.root / 'config/checkout').read_text())
+
+    def test_interactive_reinstall_prefers_live_settings_to_stale_answers(self):
+        self.prepare_reinstall()
+        with (self.config / 'matrix.env').open('a') as f:
+            f.write('DOMAIN_WEB_CLIENT="stale.ui.test"\nKETESA_ENABLED="false"\n')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        installed = yaml.safe_load(self.inventory.read_text())
+        self.assertEqual(installed['matrix_client_element_hostname'], 'element.ui.test')
+        self.assertIs(installed['matrix_ketesa_enabled'], True)
+        self.assertNotIn('stale.ui.test', (self.config / 'matrix.env').read_text())
+
+    def test_first_install_still_uses_template_defaults(self):
+        self.prepare_reinstall()
+        self.inventory.unlink()
+        (self.config / 'matrix.env').write_text(
+            'YOUR_IP="192.0.2.3"\nDOMAIN="ui.test"\nDOMAIN_MATRIX="matrix.ui.test"\n'
+            'DOMAIN_WEB_CLIENT="web.ui.test"\nELEMENT_ADMIN_ENABLED="false"\nDOMAIN_COTURN="turn.ui.test"\nDOMAIN_CALL="call.ui.test"\n'
+            'DOMAIN_NTFY="ntfy.ui.test"\nADMIN_EMAIL="fixture@ui.test"\nNEED_XRAY="no"\nTG_BRIDGE="none"\n')
+        self.start('--install', '--plain', size=(140, 50), stdin_text='admin\n' + ADMIN_FIXTURE + '\n')
+        self.see('Установка завершена!', 'EXIT=0')
+        settings = yaml.safe_load(self.inventory.read_bytes())
+        self.assertEqual(settings['matrix_server_fqn_element'], 'web.ui.test')
+        self.assertEqual(settings['devture_systemd_service_manager_up_verification_delay_seconds'], 600)
+        self.assertNotIn('your_proxy_http_proxy', settings)
+        self.assertFalse(list(self.inventory.parent.glob('vars.yml.bak-*')))
+
+    def test_reinstall_keeps_manual_settings_and_is_idempotent(self):
+        original = self.prepare_reinstall()
+        custom = """# Пакет из репозитория Debian, собственный сертификат и настройки сервисов
+matrix_playbook_docker_installation_enabled: false
+devture_systemd_service_manager_up_verification_delay_seconds: 7  # таймаут для этого узла
+coturn_tls_key_path: &key_path /lab/tls.key
+custom_key_path: *key_path
+coturn_container_additional_volumes:
+  - {src: /lab/tls.key, dst: /etc/turn.key, options: ro}
+traefik_provider_configuration_extension_yaml: |
+  tls:
+    stores: {}
+matrix_synapse_configuration_extension_yaml: |
+  user_directory:
+    enabled: false
+custom_jinja: '{{ inventory_hostname }}'
+encrypted_setting: !vault |
+  synthetic-vault-fixture
+"""
+        self.inventory.write_text(original + custom)
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        installed = self.inventory.read_bytes()
+        self.assertIn(custom.encode(), installed)
+        self.assertEqual(next(self.inventory.parent.glob('vars.yml.bak-*')).read_text(), original + custom)
+        self.tmux('kill-session', '-t', 'panel')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertEqual(self.inventory.read_bytes(), installed)
+        self.assertEqual(len(list(self.inventory.parent.glob('vars.yml.bak-*'))), 1)
+        self.assertEqual(list(self.inventory.parent.glob('*.yml')), [self.inventory])
+
+    def test_reinstall_applies_new_answers_and_keeps_host_inventory(self):
+        original = self.prepare_reinstall()
+        sibling = self.inventory.with_name('site.yml')
+        sibling.write_text('custom_site: preserved\n')
+        hosts = self.hosts.read_bytes()
+        env = self.config / 'matrix.env'
+        with env.open('a') as f:
+            f.write('DOMAIN_MATRIX="new-matrix.ui.test"\nDOMAIN_WEB_CLIENT="chat.ui.test"\n'
+                    'KETESA_ENABLED="false"\nDB_PASSWORD="stale-fixture"\n')
+        self.start('--install', '--plain', size=(140, 50), stdin_text='admin\n' + ADMIN_FIXTURE + '\n')
+        self.see('Установка завершена!', 'EXIT=0')
+        settings = yaml.safe_load(self.inventory.read_bytes())
+        self.assertEqual(settings['matrix_server_fqn_matrix'], 'new-matrix.ui.test')
+        self.assertEqual(settings['matrix_server_fqn_element'], 'chat.ui.test')
+        self.assertEqual(settings['matrix_client_element_hostname'], 'chat.ui.test')
+        self.assertIs(settings['matrix_ketesa_enabled'], False)
+        self.assertEqual(settings['postgres_connection_password'], yaml.safe_load(original)['postgres_connection_password'])
+        self.assertNotIn('stale-fixture', env.read_text())
+        self.assertEqual(self.hosts.read_bytes(), hosts)
+        self.assertEqual(sibling.read_text(), 'custom_site: preserved\n')
+        self.assertEqual(list(self.inventory.parents[1].glob('*/vars.yml')), [self.inventory])
+
+    def test_disabling_xray_keeps_unrelated_docker_arguments(self):
+        self.prepare_reinstall()
+        with self.inventory.open('a') as f:
+            f.write("""your_proxy_http_proxy: http://proxy.ui.test
+your_proxy_no_proxy: localhost
+matrix_synapse_container_extra_arguments:
+  - --env
+  - KEEP=1
+  - --env
+  - http_proxy={{ your_proxy_http_proxy }}
+  - --dns
+  - 127.0.0.11
+  - --cap-drop=ALL
+ntfy_container_extra_arguments: ["--env", "https_proxy={{ your_proxy_http_proxy }}"]
+""")
+        with (self.config / 'matrix.env').open('a') as f:
+            f.write('NEED_XRAY="no"\n')
+        self.start('--install', '--plain', size=(140, 50), stdin_text='admin\n' + ADMIN_FIXTURE + '\n')
+        self.see('Установка завершена!', 'EXIT=0')
+        settings = yaml.safe_load(self.inventory.read_bytes())
+        self.assertEqual(settings['matrix_synapse_container_extra_arguments'], ['--env', 'KEEP=1', '--cap-drop=ALL'])
+        for key in ('your_proxy_http_proxy', 'your_proxy_no_proxy', 'ntfy_container_extra_arguments'):
+            self.assertNotIn(key, settings)
+
+    def test_reinstall_edits_flow_mapping_without_losing_comments(self):
+        old = yaml.safe_load(self.prepare_reinstall())
+        old.update({'your_proxy_http_proxy': 'http://proxy.ui.test', 'your_proxy_no_proxy': 'localhost',
+                    'custom_list': [1, False, 'third']})
+        self.inventory.write_text(yaml.safe_dump(old, default_flow_style=True, width=10000).rstrip() +
+                                  '  # настройки этого сервера\n')
+        with (self.config / 'matrix.env').open('a') as f:
+            f.write('NEED_XRAY="no"\n')
+        self.start('--install', '--plain', size=(140, 50), stdin_text='admin\n' + ADMIN_FIXTURE + '\n')
+        self.see('Установка завершена!', 'EXIT=0')
+        installed = self.inventory.read_text()
+        self.assertIn('# настройки этого сервера', installed)
+        self.assertNotIn('your_proxy_', installed)
+        self.assertEqual(yaml.safe_load(installed)['custom_list'], old['custom_list'])
+
+    def test_configured_vault_secret_keeps_its_original_tag(self):
+        old = self.prepare_reinstall().split('postgres_connection_password:')[0]
+        vault = 'postgres_connection_password: !vault |\n  synthetic-vault-fixture\n'
+        self.inventory.write_text(old + vault)
+        with (self.config / 'matrix.env').open('a') as f:
+            f.write('DB_PASSWORD="unattended-fixture"\n')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertIn(vault, self.inventory.read_text())
+        self.assertNotIn('unattended-fixture', self.inventory.read_text())
+
+    def test_reinstall_rejects_duplicate_manual_keys_before_publish(self):
+        old = self.prepare_reinstall() + 'custom_scalar: first\ncustom_scalar: second\n'
+        self.inventory.write_text(old)
+        hosts = self.hosts.read_bytes()
+        self.run_reinstall()
+        self.see('повторяющиеся', 'EXIT=1')
+        self.assertEqual(self.inventory.read_text(), old)
+        self.assertEqual(self.hosts.read_bytes(), hosts)
+        self.assertFalse((self.config / 'ansible.calls').exists())
 
     def test_failed_template_download_preserves_inventory(self):
         original = self.prepare_reinstall()
@@ -267,6 +410,18 @@ class PanelTest(unittest.TestCase):
         self.see('не удалось скачать', 'EXIT=1')
         self.assertEqual(self.hosts.read_bytes(), hosts)
         self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_concurrent_reinstall_edit_keeps_live_inventory(self):
+        old = self.prepare_reinstall()
+        hosts = self.hosts.read_bytes()
+        self.stub('git', """case "$*" in *merge-base*) exit 1;; *checkout*)
+    printf 'manual_change: keep\\n' >> /root/matrix-docker-ansible-deploy/inventory/host_vars/matrix.ui.test/vars.yml;;
+esac""")
+        self.run_reinstall()
+        self.see('изменился во время подготовки', 'EXIT=1')
+        self.assertEqual(self.inventory.read_text(), old + 'manual_change: keep\n')
+        self.assertEqual(self.hosts.read_bytes(), hosts)
         self.assertFalse((self.config / 'ansible.calls').exists())
 
     def test_incomplete_template_preserves_both_files(self):
@@ -281,6 +436,8 @@ class PanelTest(unittest.TestCase):
 
     def test_remote_reinstall_keeps_custom_inventory(self):
         self.prepare_reinstall()
+        with self.inventory.open('a') as f:
+            f.write('telegram_bridge_language: en\ntelegram_bridge_image: local/testing:custom\n')
         hosts = self.hosts.read_bytes() + (
             '[telegram_bridge_servers] # своя группа\n'
             'eu ansible_host=bridge.ui.test ansible_port=2222 my_setting=yes\n'
@@ -302,7 +459,10 @@ esac''')
         self.see('Установка завершена!', 'EXIT=0')
         self.assertEqual(self.hosts.read_bytes(), hosts)
         self.assertIn('telegram-advanced/site.yml', (self.config / 'ansible.calls').read_text())
-        self.assertEqual(yaml.safe_load(self.inventory.read_text())['telegram_api_id'], 12345)
+        settings = yaml.safe_load(self.inventory.read_bytes())
+        self.assertEqual(settings['telegram_api_id'], 12345)
+        self.assertEqual(settings['telegram_bridge_language'], 'en')
+        self.assertEqual(settings['telegram_bridge_image'], 'local/testing:custom')
 
     def test_unreadable_secret_stops_reinstall(self):
         self.prepare_reinstall()

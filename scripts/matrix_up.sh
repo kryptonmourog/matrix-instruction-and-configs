@@ -437,7 +437,7 @@ usage() {
   sudo matrix-up                 панель управления, если Matrix уже установлен (в ней же установка и удаление
                                  моста Telegram); иначе установка
   sudo matrix-up --install       установка или переустановка: вопросы, параметры в $CONFIG_DIR/matrix.env,
-                                 пересоздание vars.yml
+                                 применение ответов с сохранением ручных настроек vars.yml
   sudo matrix-up --update        обновление установленного сервера до версии плейбука из релиза ${RELEASE_TAG}:
                                  ничего не спрашивает, vars.yml не пересоздаёт.
                                  Сначала сам переходит на последний релиз скрипта ${RELEASE_TAG%%.*}.x, если он вышел
@@ -615,8 +615,8 @@ find_repo_dir() {
     echo "$TARGET_HOME/matrix-docker-ansible-deploy"
 }
 
-# Переносит значения и секреты из vars.yml прошлой установки в .env (только отсутствующие в .env).
-# Без этого повторный запуск сгенерировал бы новые пароль БД и ключи и сломал бы Postgres и MAS.
+# В терминале мастер начинает с действующих настроек. При автоматической установке
+# ответы можно задать в matrix.env. Сохранённые в явном виде секреты имеют приоритет.
 EXISTING_MATRIX_HOST=""
 import_existing_vars() {
     local files=() existing key value
@@ -637,7 +637,8 @@ import_existing_vars() {
     note "$existing"
     note "Её домены и секреты переносятся в $ENV_FILE, пароль БД и ключи не изменятся."
     local imported="$WORK_DIR/imported.tsv"
-    python3 - "$existing" > "$imported" <<'PY' || die "не удалось прочитать $existing. Проверьте YAML и наличие python3-yaml"
+    cp -p -- "$existing" "$WORK_DIR/vars.yml.original"
+    python3 - "$WORK_DIR/vars.yml.original" > "$imported" <<'PY' || die "не удалось прочитать $existing. Проверьте YAML и наличие python3-yaml"
 import sys
 import yaml
 
@@ -707,11 +708,18 @@ elif str(settings.get("telegram_api_id", "")).isdigit():
 for key, value in found.items():
     print(f"{key}\t{value}")
 PY
+    local interactive=no cached
+    [ ! -t 0 ] || interactive=yes
     while IFS=$'\t' read -r key value; do
-        [ -n "$value" ] || continue
-        if [ -z "$(env_get "$key")" ]; then
-            env_set "$key" "$value"
+        cached="$(env_get "$key")"
+        if [ -z "$value" ] || [ "$value" = "$cached" ]; then
+            continue
         fi
+        case "$key" in
+            GENERIC_SECRET | DB_PASSWORD | COTURN_SECRET | MAS_ENC_KEY) ;;
+            *) [ "$interactive" = yes ] || [ -z "$cached" ] || continue ;;
+        esac
+        env_set "$key" "$value"
     done < "$imported"
 
     # Адрес отдельного сервера моста - из inventory/hosts
@@ -1194,7 +1202,7 @@ collect_input() {
         warn "мост Telegram не будет установлен: нет доступа к серверу моста по SSH. Его можно поставить позже в панели: sudo matrix-up"
     fi
     if [ "$TG_BRIDGE" != remote ] && [ -d "$BRIDGE_WSPROXY_DIR" ]; then
-        warn "на сервере есть мост Telegram на отдельном сервере ($BRIDGE_WSPROXY_DIR), а vars.yml пересоздаётся из шаблона: его подключение к Synapse пропадёт. Чтобы сохранить мост, прервите установку (Ctrl+C) и выберите в вопросе о мосте «На отдельном сервере»"
+        warn "на сервере есть мост Telegram на отдельном сервере ($BRIDGE_WSPROXY_DIR), выбранный режим отключит его регистрацию в Synapse. Чтобы сохранить мост, прервите установку (Ctrl+C) и выберите в вопросе о мосте «На отдельном сервере»"
     fi
 
     # Секреты: генерируются один раз, потом берутся из .env
@@ -1214,7 +1222,7 @@ install_base() {
 }
 
 setup_swap() {
-    if swapon --show=NAME --noheadings | grep -qx /swapfile; then
+    if swapon --show=NAME --noheadings | grep -x /swapfile >/dev/null; then
         note "Swap-файл уже включён"
         return 0
     fi
@@ -1393,14 +1401,14 @@ clone_playbook() {
 
 # Сохраняем остальные разделы INI-файла, включая переменные узлов и групп.
 prepare_matrix_hosts() {
-    python3 - "$1" "$DOMAIN_MATRIX" "$EXISTING_MATRIX_HOST" <<'PY'
+    python3 - "$1" "$MATRIX_INVENTORY_HOST" <<'PY'
 import re
 import shlex
 import sys
 from pathlib import Path
 
 path = Path(sys.argv[1])
-domain, previous = sys.argv[2:]
+domain = sys.argv[2]
 lines = path.read_bytes().decode().splitlines(keepends=True)
 section = ""
 header = None
@@ -1421,7 +1429,7 @@ for i, line in enumerate(lines):
         hosts.append((i, stripped.split()[0]))
 
 if hosts:
-    if len(hosts) != 1 or hosts[0][1] not in (domain, previous):
+    if len(hosts) != 1 or hosts[0][1] != domain:
         sys.exit("Не удалось однозначно определить локальный сервер в группе matrix_servers.")
     index, name = hosts[0]
     try:
@@ -1512,9 +1520,11 @@ PY
 }
 
 render_inventory() {
-    local out="inventory/host_vars/$DOMAIN_MATRIX/vars.yml" hosts=inventory/hosts
+    local out="inventory/host_vars/$MATRIX_INVENTORY_HOST/vars.yml" hosts=inventory/hosts
     download "$RAW_BASE/configs/vars.yml" "$WORK_DIR/vars.yml.tpl"
-    if [ -f "$out" ]; then cp -p -- "$out" "$WORK_DIR/vars.yml.original"; fi
+    if [ -f "$out" ] && [ ! -f "$WORK_DIR/vars.yml.original" ]; then
+        cp -p -- "$out" "$WORK_DIR/vars.yml.original"
+    fi
     if [ -f "$hosts" ]; then
         cp -p -- "$hosts" "$WORK_DIR/hosts.original"
         cp -- "$WORK_DIR/hosts.original" "$WORK_DIR/hosts"
@@ -1526,33 +1536,33 @@ render_inventory() {
 import json
 import re
 import sys
+from pathlib import Path
 
 import yaml
 
 template_path, env_path, out_path, need_xray, element_admin = sys.argv[1:6]
 
-values = {}
-with open(env_path, encoding="utf-8") as f:
-    for line in f:
-        m = re.match(r'^([A-Z_][A-Z0-9_]*)="(.*)"$', line.rstrip("\n"))
-        if m:
-            values[m.group(1)] = m.group(2)
+def read_answers(path):
+    return dict(re.findall(r'^([A-Z_][A-Z0-9_]*)="(.*)"$', Path(path).read_text(), re.M))
 
-# Блоки между маркерами "# @ИМЯ_BEGIN" и "# @ИМЯ_END" попадают в файл, только если они нужны
-keep = {"XRAY": need_xray == "yes", "ELEMENT_ADMIN": element_admin == "true"}
+values = read_answers(env_path)
+template = Path(template_path).read_text()
 block = re.compile(r"^# @([A-Z_]+)_(BEGIN|END)$")
-kept, skipping = [], False
-with open(template_path, encoding="utf-8") as f:
-    for line in f:
-        m = block.match(line.strip())
-        if m and m.group(1) in keep:
-            skipping = m.group(2) == "BEGIN" and not keep[m.group(1)]
-            continue
-        if not skipping:
-            kept.append(line)
 
-text = "".join(kept)
-placeholder = re.compile(r"(['\"]?)\$\{([A-Z_][A-Z0-9_]*)\}\1")
+def select_blocks(xray):
+    keep = {"XRAY": xray, "ELEMENT_ADMIN": element_admin == "true"}
+    kept = []
+    skipping = False
+    for line in template.splitlines(keepends=True):
+        marker = block.fullmatch(line.strip())
+        if marker and marker[1] in keep:
+            skipping = marker[2] == "BEGIN" and not keep[marker[1]]
+        elif not skipping:
+            kept.append(line)
+    return "".join(kept)
+
+text = select_blocks(need_xray == "yes")
+placeholder = re.compile(r"""(['"]?)\$\{([A-Z_][A-Z0-9_]*)\}\1""")
 missing = sorted({m[2] for m in placeholder.finditer(text) if not values.get(m[2])})
 if missing:
     sys.exit("В файле параметров не заполнены переменные: " + ", ".join(missing))
@@ -1579,9 +1589,84 @@ required = {"matrix_domain": "DOMAIN", "matrix_homeserver_generic_secret_key": "
 if not isinstance(rendered, dict) or any(rendered.get(k) != values[v] for k, v in required.items()):
     sys.exit("Шаблон не сохранил обязательные параметры установки.")
 
-with open(out_path, "w", encoding="utf-8") as f:
-    f.write(text)
+draft = Path(out_path)
+draft.write_text(text)
+original = draft.with_name("vars.yml.original")
+if original.exists():
+    # Сохраняем заданные значения. Пропущенные необязательные параметры оставляем пропущенными.
+    class InventoryLoader(yaml.SafeLoader):
+        pass
+    InventoryLoader.add_constructor(None, lambda loader, node: node)
+    try:
+        old = yaml.load(original.read_bytes(), Loader=InventoryLoader)
+    except yaml.YAMLError:
+        sys.exit("Не удалось прочитать исходный vars.yml.")
+    if not isinstance(old, dict):
+        sys.exit("В исходном vars.yml ожидается словарь.")
+    before = read_answers(draft.with_name("answers.before"))
+    fields = dict(re.findall(r"""^(\w+):[ \t]*['"]?\$\{(\w+)\}""", template, re.M))
+    fields.update({key: field for field, key in address_fields.items()})
+    if "matrix_client_element_hostname" in old:
+        fields["matrix_client_element_hostname"] = "DOMAIN_WEB_CLIENT"
+        rendered["matrix_client_element_hostname"] = values["DOMAIN_WEB_CLIENT"]
+        if old.get("matrix_client_element_hostname") == values["DOMAIN_WEB_CLIENT"] and "matrix_server_fqn_element" in old:
+            # У клиента может быть свой домен, а в ссылках из писем используется основной домен.
+            del fields["matrix_server_fqn_element"]
+    changes = {}
+    for key, field in fields.items():
+        if key not in rendered:
+            continue
+        value = old.get(key)
+        if value and field in ("GENERIC_SECRET", "DB_PASSWORD", "COTURN_SECRET", "MAS_ENC_KEY"):
+            continue
+        indirect = isinstance(value, yaml.Node) or (isinstance(value, str) and
+                   any(mark in value for mark in ("{{", "{%", "{#")))
+        if indirect and before.get(field) == values.get(field):
+            continue
+        changes[key] = rendered[key]
+    version_key = "matrix_playbook_migration_validated_version"
+    def version_parts(version):
+        return tuple(map(int, version.lstrip("v").split(".")))
+    previous = old.get(version_key)
+    if previous is None or (isinstance(previous, str) and re.fullmatch(r"v?\d+(?:\.\d+)*", previous)
+                            and version_parts(previous) < version_parts(rendered[version_key])):
+        changes[version_key] = rendered[version_key]
+
+    if bool(old.get("your_proxy_http_proxy")) != (need_xray == "yes"):
+        # В шаблоне каждому параметру прокси Docker соответствует отдельное значение.
+        # Меняем эти пары, сохраняя порядок остальных параметров контейнера.
+        enabled = yaml.safe_load(select_blocks(True))
+        disabled = yaml.safe_load(select_blocks(False))
+        for key in enabled:
+            if enabled[key] == disabled.get(key):
+                continue
+            if not isinstance(enabled[key], list):
+                changes[key] = enabled[key] if need_xray == "yes" else None
+                continue
+            base = disabled.get(key, [])
+            options = enabled[key][len(base):]
+            current = old.get(key, base if need_xray == "yes" else [])
+            if not isinstance(current, list) or not all(isinstance(item, str) for item in current):
+                sys.exit(f"Проверьте список {key} перед изменением режима Xray.")
+            args = current.copy()
+            for flag, value in zip(options[::2], options[1::2]):
+                pair = [flag, value]
+                matches = [i for i in range(len(args) - 1) if args[i:i+2] == pair]
+                if need_xray == "yes" and not matches:
+                    args.extend(pair)
+                elif need_xray != "yes" and matches:
+                    del args[matches[-1]:matches[-1]+2]
+            changes[key] = args or None
+    draft.with_name("wizard-changes.json").write_text(json.dumps(changes))
 PY
+    if [ -f "$WORK_DIR/vars.yml.original" ]; then
+        write_vars_draft "$WORK_DIR/vars.yml.original" "$WORK_DIR/vars.yml" --changes "$WORK_DIR/wizard-changes.json" || die "не удалось подготовить vars.yml"
+        if [ "$TG_BRIDGE" != remote ] && bridge_synapse_wired "$WORK_DIR/vars.yml" >/dev/null ||
+            { [ "$TG_BRIDGE" = none ] && grep -Fxq "$BRIDGE_BLOCK_BEGIN" "$WORK_DIR/vars.yml"; } ||
+            { [ "$TG_BRIDGE" != local ] && grep -Eiq '^matrix_bridge_mautrix_telegram_enabled: *(true|yes|on)( *#.*| *)$' "$WORK_DIR/vars.yml"; }; then
+            bridge_unwire_vars "$WORK_DIR/vars.yml"
+        fi
+    fi
     if [ "$TG_BRIDGE" = local ] || [ "$TG_BRIDGE" = remote ]; then
         local BRIDGE_VARS_FILE="$WORK_DIR/vars.yml"
         bridge_prepare_vars "$WORK_DIR/hosts"
@@ -2026,7 +2111,7 @@ PY
 }
 
 print_summary() {
-    local config="$REPO_DIR/inventory/host_vars/$DOMAIN_MATRIX/vars.yml" pass_shown="$ADMIN_PASS"
+    local config="$REPO_DIR/inventory/host_vars/$MATRIX_INVENTORY_HOST/vars.yml" pass_shown="$ADMIN_PASS"
     # Пароль, который не удалось применить, показывать нельзя: у существующего админа остался старый
     [ "$ADMIN_REGISTERED" = yes ] || pass_shown="не применён (см. предупреждение ниже)"
     read_service_addresses "$config"
@@ -2045,7 +2130,7 @@ print_summary() {
     printf '  Пароль админа: %s\n' "$pass_shown" >&9
     note "Применить ручные правки vars.yml: cd $REPO_DIR && sudo ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start"
     note "Панель управления: sudo matrix-up   Обновление: sudo matrix-up --update"
-    note "Переустановка (matrix-up --install или пункт панели) пересоздаёт vars.yml из шаблона, прошлый файл: vars.yml.bak-ДАТА. --update его не трогает."
+    note "Переустановка (matrix-up --install или пункт панели) применяет ответы к существующему vars.yml и сохраняет ручные настройки. При изменениях рядом остаётся vars.yml.bak-ДАТА."
     [ "$UI" != gum ] || note "Журнал установки: $LOG_FILE"
     if [ "$ADMIN_REGISTERED" != yes ]; then
         warn "администратор $ADMIN_NICK не зарегистрирован. Если такой пользователь уже был, его пароль остался прежним. Другая частая причина: MAS счёл пароль слишком простым."
@@ -2296,16 +2381,17 @@ PY
 # Ключ, уже заданный вне блока одной строкой, меняется на месте; многострочный - конфликт (остановка).
 # none убирает блок. synapse - подключить регистрацию моста к Synapse (только когда файл уже есть).
 bridge_write_vars() {
-    local admin="${TG_ADMIN:-}"
+    local admin="${TG_ADMIN:-}" keep_site_defaults=no
+    if [ "$MODE" = install ] && [ -f "$WORK_DIR/vars.yml.original" ]; then keep_site_defaults=yes; fi
     [ -n "$admin" ] || admin="@${ADMIN_NICK:-admin}:$DOMAIN"
     python3 - "$1" "$2" "${3:-}" "$ENV_FILE" "$BRIDGE_IMAGE" "${NEED_XRAY:-no}" "$TG_PERSONAL_CHANNELS" "$admin" \
-        "$BRIDGE_BLOCK_BEGIN" "$BRIDGE_BLOCK_END" "$DOCKER_BRIDGE_IP" <<'PY' || die "не удалось записать настройки моста в $1"
+        "$BRIDGE_BLOCK_BEGIN" "$BRIDGE_BLOCK_END" "$DOCKER_BRIDGE_IP" "$keep_site_defaults" <<'PY' || die "не удалось записать настройки моста в $1"
 import json
 import re
 import sys
 
 (path, mode, synapse, env_path, image, need_xray, personal, admin,
- begin, end, docker_ip) = sys.argv[1:12]
+ begin, end, docker_ip, keep_site_defaults) = sys.argv[1:13]
 
 env = {}
 with open(env_path, encoding="utf-8") as f:
@@ -2363,6 +2449,10 @@ def multi(key, text):
 
 
 skip_outside = {"matrix_admin"}
+if keep_site_defaults == "yes":
+    skip_outside.update(("telegram_bridge_language", "matrix_bridge_mautrix_telegram_container_image",
+                         "matrix_bridge_mautrix_telegram_bridge_personal_filtering_spaces",
+                         "matrix_bridge_mautrix_telegram_configuration_extension_yaml"))
 enc = env.get("TG_ENCRYPTION") == "true"
 if mode == "local":
     ext = [
@@ -2618,7 +2708,7 @@ bridge_check_local() {
         # может не быть после её потери или он мог устареть, пока мост работал в другом месте.
         # Подходящий ключ утрачен, поэтому разрешаем мосту создать новые ключи.
         if [ "$attempt" != 1 ] || ! journalctl -u "$unit" -n 50 --no-pager 2> /dev/null \
-            | grep -qE "Server already has cross-signing keys, but no key in database|Failed to verify with recovery key"; then
+            | grep -E "Server already has cross-signing keys, but no key in database|Failed to verify with recovery key" >/dev/null; then
             break
         fi
         bridge_local_overwrite_keys || break
@@ -2832,7 +2922,7 @@ $wired
         if [ "$rc" -eq 0 ]; then
             rm -rf /matrix/mautrix-telegram
             # При использовании PostgreSQL сессии и ключ шифрования бота хранятся в базе данных.
-            if docker ps --format '{{.Names}}' 2> /dev/null | grep -qx matrix-postgres; then
+            if docker ps --format '{{.Names}}' 2> /dev/null | grep -x matrix-postgres >/dev/null; then
                 docker exec matrix-postgres sh -c 'psql -U "$POSTGRES_USER" -d postgres -qc "DROP DATABASE IF EXISTS matrix_mautrix_telegram WITH (FORCE)"' >> "$LOG_FILE" 2>&1 \
                     || warn "базу matrix_mautrix_telegram в Postgres удалить не удалось, подробности в $LOG_FILE"
             fi
@@ -2866,7 +2956,7 @@ bridge_ensure_no_proxy() {
     local file="$1" peer=matrix-mautrix-telegram
     [ "$BRIDGE_KIND" = local ] || peer=matrix-telegram-wsproxy
     grep -q '^your_proxy_no_proxy:' "$file" || return 0
-    grep '^your_proxy_no_proxy:' "$file" | grep -qF "$peer" && return 0
+    grep '^your_proxy_no_proxy:' "$file" | grep -F "$peer" >/dev/null && return 0
     local rc=0
     python3 - "$file" "$peer" << 'PYEOF' || rc=$?
 import re, sys
@@ -3081,9 +3171,9 @@ panel_public_ports() {
     done
 }
 
-# Меняем только указанные скалярные значения верхнего уровня. Запись всего inventory изменила бы
-# другие комментарии, шаблоны Jinja, ссылки YAML и блоки Ansible Vault.
-write_address_draft() {
+# Подставляем изменённые значения в исходный YAML. При записи всего файла PyYAML
+# изменил бы другие комментарии, шаблоны Jinja, ссылки YAML и значения с тегом !vault.
+write_vars_draft() {
     python3 - "$@" <<'PY'
 import json
 import sys
@@ -3092,57 +3182,81 @@ from pathlib import Path
 import yaml
 from yaml.events import AliasEvent, ScalarEvent
 
-original, draft, *pairs = sys.argv[1:]
-changes = dict(zip(pairs[::2], pairs[1::2]))
+original, draft, *args = sys.argv[1:]
+if args and args[0] == "--changes":
+    changes = json.loads(Path(args[1]).read_text())
+else:
+    changes = dict(zip(args[::2], args[1::2]))
+    for key in ("matrix_element_admin_enabled", "matrix_ketesa_enabled"):
+        if key in changes:
+            changes[key] = changes[key] == "true"
 
-def encode(key):
-    if key in ("matrix_element_admin_enabled", "matrix_ketesa_enabled"):
-        return changes[key]  # Панель передаёт логическое значение YAML.
-    return json.dumps(changes[key])
+class InventoryLoader(yaml.SafeLoader):
+    pass
 
-try:
-    text = Path(original).read_bytes().decode("utf-8")
-    root = yaml.compose(text, Loader=yaml.BaseLoader)
+InventoryLoader.add_constructor(None, lambda loader, node: node)
+
+def edit(text):
+    root = yaml.compose(text)
     if not isinstance(root, yaml.MappingNode):
-        sys.exit("Не удалось прочитать параметры vars.yml.")
-    # События разбора сохраняют позицию ссылки YAML в месте её использования.
-    events = list(yaml.parse(text, Loader=yaml.BaseLoader))
-    after_key = {e.start_mark.index: events[i + 1] for i, e in enumerate(events) if isinstance(e, ScalarEvent)}
-    edits = []
-    seen = set()
+        raise ValueError
+    current = yaml.load(text, Loader=InventoryLoader)
+    events = list(yaml.parse(text))
+    after_key = {e.start_mark.index: events[i+1] for i, e in enumerate(events) if isinstance(e, ScalarEvent)}
     newline = "\r\n" if "\r\n" in text else "\n"
-    for key, _ in root.value:
-        if not isinstance(key, yaml.ScalarNode) or key.value not in changes:
+    edits = []
+    missing = dict(changes)
+    seen = set()
+    commas = [t.start_mark.index for t in yaml.scan(text) if isinstance(t, yaml.FlowEntryToken)] if root.flow_style else []
+    for index, (key, node) in enumerate(root.value):
+        if not isinstance(key, yaml.ScalarNode) or key.value in seen:
+            sys.exit("Проверьте повторяющиеся или составные ключи в vars.yml.")
+        name = key.value
+        seen.add(name)
+        if name not in changes:
             continue
-        value = after_key[key.start_mark.index]
-        if key.value in seen or not isinstance(value, (AliasEvent, ScalarEvent)):
-            sys.exit(f"Проверьте значение {key.value} в vars.yml.")
-        seen.add(key.value)
-        start, end = value.start_mark.index, value.end_mark.index
-        replacement = encode(key.value)
-        if isinstance(value, ScalarEvent) and value.anchor:
-            replacement = "&" + value.anchor + " " + replacement
-        if start == end:  # ключ с пустым значением
-            replacement = " " + replacement
+        desired = missing.pop(name)
+        if desired is not None and type(current[name]) is type(desired) and current[name] == desired:
+            continue
+        event = after_key[key.start_mark.index]
+        start = event.start_mark.index
+        end = event.end_mark.index if isinstance(event, (AliasEvent, ScalarEvent)) else node.end_mark.index
+        if desired is None:
+            if root.flow_style:
+                following = root.value[index+1][0].start_mark.index if index+1 < len(root.value) else root.end_mark.index
+                comma = next((i for i in commas if end <= i < following), None)
+                if comma is not None:
+                    edits.append((comma, comma+1, ""))
+            start = key.start_mark.index
+            value = ""
+        else:
+            value = json.dumps(desired, ensure_ascii=False)
+            if getattr(event, "anchor", None) and not isinstance(event, AliasEvent):
+                value = "&" + event.anchor + " " + value
+            if end == start:
+                value = " " + value
         if text[start:end].endswith("\n"):
-            replacement += newline
-        edits.append((start, end, replacement))
-    missing = [k for k in changes if k not in seen]
-    if missing and root.flow_style:
+            value += newline
+        edits.append((start, end, value))
+    fields = [k + ": " + json.dumps(v, ensure_ascii=False)
+              for k, v in missing.items() if v is not None and (k not in current or current[k] != v)]
+    if fields and root.flow_style:
         at = root.value[0][0].start_mark.index if root.value else root.end_mark.index - 1
-        fields = [k + ": " + encode(k) for k in missing]
         edits.append((at, at, ", ".join(fields) + (", " if root.value else "")))
-    elif missing:
+    elif fields:
         at = root.end_mark.index
-        indent = " " * root.start_mark.column
-        lines = [indent + k + ": " + encode(k) for k in missing]
+        lines = [(" " * root.start_mark.column) + field for field in fields]
         edits.append((at, at, ("" if text[:at].endswith("\n") else newline) + newline.join(lines) + newline))
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
-    result = yaml.load(text, Loader=yaml.BaseLoader)
-    if any(result.get(key) != value for key, value in changes.items()):
+    result = yaml.load(text, Loader=InventoryLoader)
+    if any((key in result if value is None else
+            type(result.get(key)) is not type(value) or result[key] != value) for key, value in changes.items()):
         raise ValueError
-    Path(draft).write_bytes(text.encode("utf-8"))
+    return text
+
+try:
+    Path(draft).write_bytes(edit(Path(original).read_bytes().decode()).encode())
 except (OSError, ValueError, KeyError, yaml.YAMLError):
     sys.exit("Не удалось подготовить изменения в vars.yml.")
 PY
@@ -3286,7 +3400,7 @@ panel_web_addresses() {
                 if [ "$name" = element ] && [ "$hostname" != "$element_base" ]; then
                     changes+=(matrix_server_fqn_element "$hostname")
                 fi
-                if ! write_address_draft "$original" "$draft" "${changes[@]}"; then
+                if ! write_vars_draft "$original" "$draft" "${changes[@]}"; then
                     PANEL_MSG="Не удалось подготовить новый адрес $choice."
                     return 0
                 fi
@@ -3302,7 +3416,7 @@ panel_web_addresses() {
                     fi
                     if [ "${#preserve[@]}" -gt 0 ]; then
                         changes+=("${preserve[@]}")
-                        write_address_draft "$original" "$draft" "${changes[@]}" || die "не удалось сохранить домены остальных сервисов"
+                        write_vars_draft "$original" "$draft" "${changes[@]}" || die "не удалось сохранить домены остальных сервисов"
                         read_service_addresses "$PANEL_CONFIG" "$draft"
                     fi
                 fi
@@ -3429,7 +3543,7 @@ panel_toggle() {
     fi
     changes=("$key" "$new")
     [ -z "$hostname" ] || changes+=(matrix_element_admin_hostname "$hostname")
-    write_address_draft "$original" "$draft" "${changes[@]}" || die "не удалось изменить параметры $label"
+    write_vars_draft "$original" "$draft" "${changes[@]}" || die "не удалось изменить параметры $label"
     if [ "$new" = true ]; then
         read_service_addresses "$PANEL_CONFIG" "$draft"
         check_web_address "$what" "$label" || return 0
@@ -3693,7 +3807,9 @@ install_self
 prepare_env_file
 REPO_DIR="$(find_repo_dir)"
 import_existing_vars
+cp -- "$ENV_FILE" "$WORK_DIR/answers.before"
 collect_input
+MATRIX_INVENTORY_HOST="${EXISTING_MATRIX_HOST:-$DOMAIN_MATRIX}"
 
 STEP_TOTAL=9
 [ "$NEED_XRAY" != yes ] || STEP_TOTAL=$((STEP_TOTAL + 1))
@@ -3719,10 +3835,10 @@ if [ "$TG_BRIDGE" = remote ]; then
     run_step "Роль моста Telegram" bridge_fetch_role
     STEP_HINT="10–20 минут, подробности: tail -f $LOG_FILE"
     run_step "Установка моста на $TG_HOST" bridge_run_site
-    if bridge_synapse_wired "$REPO_DIR/inventory/host_vars/$DOMAIN_MATRIX/vars.yml" > /dev/null; then
+    if bridge_synapse_wired "$REPO_DIR/inventory/host_vars/$MATRIX_INVENTORY_HOST/vars.yml" > /dev/null; then
         run_step "Подключение моста к Synapse" note "Synapse уже подключён к мосту"
     else
-        run_step "Подключение моста к Synapse" bridge_connect_synapse "$REPO_DIR/inventory/host_vars/$DOMAIN_MATRIX/vars.yml"
+        run_step "Подключение моста к Synapse" bridge_connect_synapse "$REPO_DIR/inventory/host_vars/$MATRIX_INVENTORY_HOST/vars.yml"
     fi
     STEP_HINT=""
     run_step "Проверка моста" bridge_verify
