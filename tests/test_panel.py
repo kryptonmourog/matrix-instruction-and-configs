@@ -498,6 +498,15 @@ esac''')
         self.see('Установка завершена!', 'EXIT=0')
         self.assertTrue((self.config / 'compose-installed').exists())
 
+    def test_existing_ansible_core_is_upgraded_with_the_collections(self):
+        self.prepare_remote_reinstall()
+        self.stub('apt-get', '''case " $* " in
+    *" install -y ansible ansible-core "*) touch /etc/matrix_up/core-upgraded;;
+esac''')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertTrue((self.config / 'core-upgraded').exists())
+
     def test_remote_bridge_installs_docker_ce_compose(self):
         self.mock_missing_compose('docker-ce-cli', 'docker-compose-plugin')
         self.run_reinstall()

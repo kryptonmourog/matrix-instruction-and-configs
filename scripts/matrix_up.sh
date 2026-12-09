@@ -1357,7 +1357,8 @@ install_just_upstream() {
 
 install_ansible() {
     run_with_retry "add-apt-repository --yes --update ppa:ansible/ansible" 5
-    apt_with_dpkg_lock install -y ansible
+    # Зависимость пакета ansible из PPA допускает и старую версию ansible-core из Ubuntu.
+    apt_with_dpkg_lock install -y ansible ansible-core
     # just: сначала из репозитория Ubuntu (24.04+), иначе с just.systems.
     # Подходит ли версия к justfile плейбука, проверяется после клонирования (ensure_just_works).
     if ! command -v just > /dev/null 2>&1; then
