@@ -1214,11 +1214,16 @@ collect_input() {
 
 # ---------- шаг 2: базовые пакеты и swap ----------
 
+# Между шагами установки фоновое обновление Ubuntu может занять блокировку dpkg.
+apt_with_dpkg_lock() {
+    apt-get -o DPkg::Lock::Timeout=300 "$@"
+}
+
 install_base() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
-    apt-get upgrade -y
-    apt-get install -y curl git python3 python3-yaml python3-pip wget ufw openssl software-properties-common
+    apt_with_dpkg_lock upgrade -y
+    apt_with_dpkg_lock install -y curl git python3 python3-yaml python3-pip wget ufw openssl software-properties-common
 }
 
 setup_swap() {
@@ -1246,7 +1251,7 @@ setup_xray() {
     download "$RAW_BASE/scripts/dependency/xray_configurator.js" "$WORK_DIR/xray_configurator.js"
     download "$RAW_BASE/configs/xray.json" "$WORK_DIR/xray.json"
 
-    apt-get install -y nodejs npm
+    apt_with_dpkg_lock install -y nodejs npm
 
     # Собираем конфиг из vless-ссылки. Ошибка останавливает скрипт здесь, а не уходит в установку.
     (cd "$WORK_DIR" && node xray_configurator.js "$VLESS_LINK") || die "не удалось собрать конфиг Xray из ссылки"
@@ -1352,11 +1357,11 @@ install_just_upstream() {
 
 install_ansible() {
     run_with_retry "add-apt-repository --yes --update ppa:ansible/ansible" 5
-    apt-get install -y ansible
+    apt_with_dpkg_lock install -y ansible
     # just: сначала из репозитория Ubuntu (24.04+), иначе с just.systems.
     # Подходит ли версия к justfile плейбука, проверяется после клонирования (ensure_just_works).
     if ! command -v just > /dev/null 2>&1; then
-        apt-get install -y just || install_just_upstream || die "не удалось установить just"
+        apt_with_dpkg_lock install -y just || install_just_upstream || die "не удалось установить just"
     fi
 }
 
@@ -1830,7 +1835,7 @@ setup_firewall() {
     flock -x "$lock_fd"
 
     if ! command -v nft >/dev/null || ! command -v ufw >/dev/null; then
-        apt-get install -y nftables ufw
+        apt_with_dpkg_lock install -y nftables ufw
     fi
     if [ -z "$original" ] && [ ! -e "$profile" ]; then
         candidate="$WORK_DIR/matrix-up.profile"
@@ -2676,7 +2681,7 @@ bridge_run_site() {
         else
             die "Для удалённого моста нужен Docker Compose на сервере Matrix. Установите плагин для своего Docker и проверьте docker compose version"
         fi
-        if ! apt-get install -y --no-remove "$package" || ! docker compose version > /dev/null; then
+        if ! apt_with_dpkg_lock install -y --no-remove "$package" || ! docker compose version > /dev/null; then
             die "не удалось установить Docker Compose на сервере Matrix из пакета $package"
         fi
     fi

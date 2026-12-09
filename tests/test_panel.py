@@ -476,8 +476,21 @@ esac''')
 fi''')
         self.stub('dpkg-query', f'''if [ "$3" = "{engine}" ]; then printf 'install ok installed'; else exit 1; fi''')
         self.stub('apt-get', f'''case "$*" in
-    *docker-compose*) test "$*" = "install -y --no-remove {package}" && touch /etc/matrix_up/compose-installed;;
+    *docker-compose*) test "$*" = "-o DPkg::Lock::Timeout=300 install -y --no-remove {package}" && touch /etc/matrix_up/compose-installed;;
 esac''')
+
+    def test_reinstall_waits_for_dpkg_during_package_changes(self):
+        self.prepare_reinstall()
+        self.stub('apt-get', '''case " $* " in
+    *" install "*|*" upgrade "*)
+        test "$1 $2" = "-o DPkg::Lock::Timeout=300" || exit 100
+        echo "$*" >> /etc/matrix_up/package-changes;;
+esac''')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        calls = (self.config / 'package-changes').read_text()
+        self.assertIn('upgrade -y', calls)
+        self.assertIn('install -y ansible', calls)
 
     def test_remote_bridge_installs_ubuntu_compose(self):
         self.mock_missing_compose('docker.io', 'docker-compose-v2')
