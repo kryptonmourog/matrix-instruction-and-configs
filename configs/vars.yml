@@ -181,7 +181,7 @@ livekit_rtc_use_external_ip: true
 livekit_rtc_external_ip: "{{ your_ip }}"
 
 # По умолчанию Ketesa доступна на домене Matrix по пути /synapse-admin/.
-# Для отдельного домена задай matrix_ketesa_hostname и matrix_ketesa_path_prefix.
+# Домен и путь меняются в sudo matrix-up → Адреса веб-интерфейсов → Ketesa.
 # Включается и выключается в панели: sudo matrix-up
 matrix_ketesa_enabled: ${KETESA_ENABLED}
 # Админка Element Admin (на своём поддомене, нужен MAS). Включается и выключается в панели: sudo matrix-up

@@ -60,14 +60,9 @@ Enable **encryption** to encrypt new direct chats on the Matrix side. In these r
 
 ## Manage and update the server
 
-To serve Ketesa at `https://ketesa.example.org/`, point the subdomain at the server and set both variables in `inventory/host_vars/<host>/vars.yml`. Changing only the hostname keeps the default path, `/synapse-admin/`.
+To move Ketesa to `https://ketesa.example.org/`, point the subdomain at the server. In `sudo matrix-up`, open **Адреса веб-интерфейсов → Ketesa** (Web interface addresses → Ketesa). Enter `ketesa.example.org` and the path `/`. Review the URL and confirm. The panel saves the settings and runs the playbook. If Ketesa is disabled, the panel saves the address for the next time you enable it.
 
-```yaml
-matrix_ketesa_hostname: ketesa.example.org
-matrix_ketesa_path_prefix: /
-```
-
-For Element Web, set `matrix_client_element_hostname` and `matrix_client_element_path_prefix`. For Element Admin, set `matrix_element_admin_hostname`. The pinned playbook supports only the root path (`/`) for Element Admin. Apply the changes with the playbook, then open `sudo matrix-up` or choose **Обновить состояние** (Refresh status) in the panel to reread the addresses from `vars.yml`.
+The same menu lets you change the domain and path for Element Web or the domain for Element Admin. The playbook serves Element Admin at the root path (`/`). The panel reads the current values from `vars.yml` and the installed roles and makes a backup before editing the file.
 
 | Task | Command | What it does |
 |---|---|---|

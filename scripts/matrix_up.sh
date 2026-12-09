@@ -715,7 +715,7 @@ QUESTIONS=(YOUR_IP DOMAIN DOMAIN_MATRIX DOMAIN_WEB_CLIENT KETESA_ENABLED ELEMENT
     ADMIN_EMAIL NEED_XRAY VLESS_LINK
     TG_BRIDGE TG_API_ID TG_API_HASH TG_HOST TG_SSH_PORT TG_ENCRYPTION TG_DIRECT_MEDIA TG_MEDIA_DOMAIN TG_ADMIN
     ADMIN_NICK ADMIN_PASS)
-SUBDOMAINS=(DOMAIN_MATRIX DOMAIN_WEB_CLIENT DOMAIN_ADMIN_PANEL DOMAIN_COTURN DOMAIN_CALL DOMAIN_NTFY TG_MEDIA_DOMAIN)
+SUBDOMAINS=(DOMAIN_MATRIX DOMAIN_WEB_CLIENT DOMAIN_ADMIN_PANEL KETESA_HOSTNAME DOMAIN_COTURN DOMAIN_CALL DOMAIN_NTFY TG_MEDIA_DOMAIN)
 # Поля, уже показанные в этом запуске: при возврате назад и движении вперёд они спрашиваются снова
 declare -A ASKED_FIELDS=()
 ADMIN_NICK=""
@@ -1378,6 +1378,7 @@ render_inventory() {
     fi
 
     python3 - "$WORK_DIR/vars.yml.tpl" "$ENV_FILE" "$out" "$NEED_XRAY" "$ELEMENT_ADMIN_ENABLED" <<'PY' || die "не удалось собрать vars.yml"
+import json
 import re
 import sys
 
@@ -1409,6 +1410,17 @@ missing = sorted({name for name in placeholder.findall(text) if not values.get(n
 if missing:
     sys.exit("В файле параметров не заполнены переменные: " + ", ".join(missing))
 text = placeholder.sub(lambda m: values[m.group(1)], text)
+
+address_fields = {
+    "KETESA_HOSTNAME": "matrix_ketesa_hostname",
+    "KETESA_PATH_PREFIX": "matrix_ketesa_path_prefix",
+    "ELEMENT_WEB_PATH_PREFIX": "matrix_client_element_path_prefix",
+}
+if element_admin != "true":
+    address_fields["DOMAIN_ADMIN_PANEL"] = "matrix_element_admin_hostname"
+for field, key in address_fields.items():
+    if values.get(field):
+        text += "\n" + key + ": " + json.dumps(values[field]) + "\n"
 
 with open(out_path, "w", encoding="utf-8") as f:
     f.write(text)
@@ -1688,7 +1700,7 @@ declare -A SERVICE
 read_service_addresses() {
     local config="$1" data key value unknown="адрес не определён (см. vars.yml)"
     SERVICE=([matrix]="$unknown" [element]="$unknown" [ketesa]="$unknown" [element_admin]="$unknown")
-    if ! data="$(python3 - "$config" "$BRIDGE_ROLE_DIR" <<'PY'
+    if ! data="$(python3 - "$config" "$BRIDGE_ROLE_DIR" "${2:-$config}" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -1722,7 +1734,7 @@ try:
     for path in sources:
         if path.is_file():
             values.update(read_vars(path))
-    settings = read_vars(config)
+    settings = read_vars(Path(sys.argv[3]))
     values.update(settings)
 except (OSError, ValueError, yaml.YAMLError):
     sys.exit(1)
@@ -1790,11 +1802,13 @@ emit("server_name", lambda: scalar("matrix_server_fqn_matrix"))
 emit("domain", lambda: scalar("matrix_domain"))
 emit("matrix", homeserver)
 print("element_admin_has_hostname", str(settings.get("matrix_element_admin_hostname") not in (None, "")).lower(), sep="\t")
-emit("element_admin_hostname", lambda: scalar("matrix_element_admin_hostname"))
 emit("local_bot", lambda: "@" + scalar("matrix_bridge_mautrix_telegram_appservice_bot_username")
      + ":" + scalar("matrix_bridge_mautrix_telegram_homeserver_domain"))
 emit("remote_bot", lambda: "@" + scalar("telegram_bridge_bot_username") + ":" + scalar("telegram_homeserver_domain"))
 for service, name in (("client_element", "element"), ("ketesa", "ketesa"), ("element_admin", "element_admin")):
+    emit(name + "_hostname", lambda: scalar(f"matrix_{service}_hostname"))
+    emit(name + "_path", lambda: scalar(f"matrix_{service}_path_prefix"))
+    emit(name + "_url", lambda: web_url(service))
     key = f"matrix_{service}_enabled"
     try:
         active = boolean(scalar(key))
@@ -2861,6 +2875,186 @@ panel_public_ports() {
     done
 }
 
+# Меняем только указанные скалярные значения верхнего уровня. Запись всего inventory изменила бы
+# другие комментарии, шаблоны Jinja, ссылки YAML и блоки Ansible Vault.
+write_address_draft() {
+    python3 - "$@" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+import yaml
+from yaml.events import AliasEvent, ScalarEvent
+
+original, draft, *pairs = sys.argv[1:]
+changes = dict(zip(pairs[::2], pairs[1::2]))
+try:
+    text = Path(original).read_bytes().decode("utf-8")
+    root = yaml.compose(text, Loader=yaml.BaseLoader)
+    if not isinstance(root, yaml.MappingNode):
+        sys.exit("Не удалось прочитать параметры vars.yml.")
+    # События разбора сохраняют позицию ссылки YAML в месте её использования.
+    events = list(yaml.parse(text, Loader=yaml.BaseLoader))
+    after_key = {e.start_mark.index: events[i + 1] for i, e in enumerate(events) if isinstance(e, ScalarEvent)}
+    edits = []
+    seen = set()
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for key, _ in root.value:
+        if not isinstance(key, yaml.ScalarNode) or key.value not in changes:
+            continue
+        value = after_key[key.start_mark.index]
+        if key.value in seen or not isinstance(value, (AliasEvent, ScalarEvent)):
+            sys.exit(f"Проверьте значение {key.value} в vars.yml.")
+        seen.add(key.value)
+        start, end = value.start_mark.index, value.end_mark.index
+        replacement = json.dumps(changes[key.value])
+        if isinstance(value, ScalarEvent) and value.anchor:
+            replacement = "&" + value.anchor + " " + replacement
+        if start == end:  # ключ с пустым значением
+            replacement = " " + replacement
+        if text[start:end].endswith("\n"):
+            replacement += newline
+        edits.append((start, end, replacement))
+    missing = [k for k in changes if k not in seen]
+    if missing and root.flow_style:
+        at = root.value[0][0].start_mark.index if root.value else root.end_mark.index - 1
+        fields = [k + ": " + json.dumps(changes[k]) for k in missing]
+        edits.append((at, at, ", ".join(fields) + (", " if root.value else "")))
+    elif missing:
+        at = root.end_mark.index
+        indent = " " * root.start_mark.column
+        lines = [indent + k + ": " + json.dumps(changes[k]) for k in missing]
+        edits.append((at, at, ("" if text[:at].endswith("\n") else newline) + newline.join(lines) + newline))
+    for start, end, value in sorted(edits, reverse=True):
+        text = text[:start] + value + text[end:]
+    result = yaml.load(text, Loader=yaml.BaseLoader)
+    if any(result.get(key) != value for key, value in changes.items()):
+        raise ValueError
+    Path(draft).write_bytes(text.encode("utf-8"))
+except (OSError, ValueError, KeyError, yaml.YAMLError):
+    sys.exit("Не удалось подготовить изменения в vars.yml.")
+PY
+}
+
+# Удерживаем блокировку каталога до завершения замены и применения inventory.
+apply_web_address() (
+    local original="$1" draft="$2" active="$3" target dir backup temp
+    shift 3
+    target="$(realpath -e -- "$PANEL_CONFIG")"
+    dir="$(dirname "$target")"
+    exec 7<"$dir"
+    flock -x 7
+    cmp -s -- "$original" "$target" || die "vars.yml изменился во время редактирования. Откройте адрес в панели ещё раз."
+    if ! cmp -s -- "$original" "$draft"; then
+        backup="$(mktemp -- "$target.bak-$(date +%Y%m%d-%H%M%S)-XXXXXX")"
+        cat -- "$original" > "$backup"
+        temp="$(mktemp -- "$dir/.matrix-up-address-XXXXXX")"
+        trap 'rm -f -- "$temp"' EXIT
+        cp --preserve=all -- "$target" "$temp"
+        cat -- "$draft" > "$temp"
+        # До замены vars.yml обновляем сохранённые ответы мастера.
+        prepare_env_file
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                matrix_ketesa_hostname) env_set KETESA_HOSTNAME "$2" ;;
+                matrix_ketesa_path_prefix) env_set KETESA_PATH_PREFIX "$2" ;;
+                matrix_client_element_hostname) env_set DOMAIN_WEB_CLIENT "$2" ;;
+                matrix_client_element_path_prefix) env_set ELEMENT_WEB_PATH_PREFIX "$2" ;;
+                matrix_element_admin_hostname) env_set DOMAIN_ADMIN_PANEL "$2" ;;
+            esac
+            shift 2
+        done
+        mv -fT -- "$temp" "$target"
+    fi
+    if [ "$active" = true ]; then
+        cd "$(find_repo_dir)"
+        load_proxy_env
+        run_with_retry "ansible-playbook -i inventory/hosts setup.yml --tags=install-all,start" 3 \
+            || die "Адрес сохранён, но плейбук не завершился. Чтобы повторить, откройте «Адреса веб-интерфейсов» и примените этот адрес ещё раз."
+    fi
+)
+
+panel_web_addresses() {
+    local choice name service hostname path active old_host old_path url other other_url question rc=0
+    local original="$WORK_DIR/address-original" draft="$WORK_DIR/address-draft" changes=()
+    cp -- "$PANEL_CONFIG" "$original"
+    read_service_addresses "$PANEL_CONFIG" "$original"
+    ui_clear
+    ui_banner "Адреса веб-интерфейсов" "Для нового домена направьте DNS-запись на этот сервер."
+    ui_table "Ketesa" "${SERVICE[ketesa]}" "Element Admin" "${SERVICE[element_admin]}" "Element Web" "${SERVICE[element]}"
+    choice="$(ui_menu "Адрес какого сервиса изменить?" "Ketesa" "Element Admin" "Element Web" "Назад")" || rc=$?
+    [ "$rc" != "$BACK" ] && [ "$choice" != "Назад" ] || return 0
+    [ "$rc" -eq 0 ] || exit "$rc"
+    case "$choice" in
+        Ketesa) name=ketesa service=ketesa ;;
+        "Element Admin") name=element_admin service=element_admin ;;
+        "Element Web") name=element service=client_element ;;
+    esac
+    active="${SERVICE[matrix_${service}_enabled]:-}"
+    if [ -z "$active" ]; then
+        PANEL_MSG="Не удалось определить, включён ли $choice в vars.yml."
+        return 0
+    fi
+    old_host="${SERVICE[${name}_hostname]:-}"
+    old_path="${SERVICE[${name}_path]:-}"
+    hostname="$old_host"
+    while true; do
+        hostname="$(prompt_value "Домен $choice" "$hostname")" || rc=$?
+        [ "$rc" != "$BACK" ] || return 0
+        [ "$rc" -eq 0 ] || exit "$rc"
+        hostname="$(normalize_domain "$hostname")"
+        if [ -n "$hostname" ] && [ "$hostname" = "$old_host" ]; then break; fi
+        if is_domain "$hostname" && [ "${#hostname}" -le 253 ] && [[ ! "$hostname" =~ [^.]{64} ]]; then break; fi
+        ui_invalid "Введите доменное имя, например ketesa.example.org."
+    done
+    path=/
+    if [ "$service" != element_admin ]; then
+        path="$old_path"
+        while true; do
+            path="$(prompt_value "Путь $choice (например / или /admin)" "$path")" || rc=$?
+            [ "$rc" != "$BACK" ] || return 0
+            [ "$rc" -eq 0 ] || exit "$rc"
+            if [ "$path" = / ] || { [[ "$path" = /* ]] && [ "$path" = "$old_path" ]; }; then break; fi
+            path="${path%/}"
+            if [[ "$path" =~ ^(/[a-zA-Z0-9._~-]+)+$ ]] && [[ ! "$path/" =~ /\.\.?/ ]]; then break; fi
+            ui_invalid "Введите путь вида / или /apps/admin."
+        done
+    fi
+    [ "$hostname" = "$old_host" ] || changes+=("matrix_${service}_hostname" "$hostname")
+    [ "$path" = "$old_path" ] || changes+=("matrix_${service}_path_prefix" "$path")
+    if ! write_address_draft "$original" "$draft" "${changes[@]}"; then
+        PANEL_MSG="Не удалось подготовить новый адрес $choice."
+        return 0
+    fi
+    read_service_addresses "$PANEL_CONFIG" "$draft"
+    url="${SERVICE[${name}_url]:-}"
+    if [[ "$url" != https://* && "$url" != http://* ]]; then
+        PANEL_MSG="Не удалось определить итоговый URL $choice."
+        return 0
+    fi
+    for other in ketesa element_admin element; do
+        other_url="${SERVICE[$other]}"
+        if [ "$other" != "$name" ] && [ "${url#*://}" = "${other_url#*://}" ]; then
+            PANEL_MSG="Этот домен и путь уже использует другой веб-интерфейс: $other_url"
+            return 0
+        fi
+    done
+    ui_table "Новый адрес $choice" "$url"
+    if [ "$active" = true ]; then
+        question="Применить адрес? Плейбук обновит настройки и перезапустит сервисы Matrix."
+    else
+        question="Сохранить адрес? $choice выключен. Адрес начнёт действовать при включении."
+    fi
+    ui_yes_no "$question" no || rc=$?
+    if [ "$rc" = 1 ] || [ "$rc" = "$BACK" ]; then return 0; fi
+    [ "$rc" -eq 0 ] || exit "$rc"
+    STEP_NO=0
+    STEP_TOTAL=1
+    run_step "Сохранение адреса $choice" apply_web_address "$original" "$draft" "$active" "${changes[@]}"
+    PANEL_MSG="Адрес $choice сохранён для следующего включения: $url"
+    [ "$active" != true ] || PANEL_MSG="Адрес $choice применён: $url"
+}
+
 panel_log() {
     local log="/var/log/matrix_up.log"
     if [ ! -s "$log" ]; then
@@ -3027,6 +3221,7 @@ run_panel() {
             "Публичные порты" \
             "$ketesa_item" \
             "$element_admin_item" \
+            "Адреса веб-интерфейсов" \
             "${bridge_items[@]}" \
             "Изменить параметры и переустановить" \
             "Журнал последней установки" \
@@ -3038,6 +3233,7 @@ run_panel() {
             *"админку Element Admin") panel_toggle element_admin ;;
             "Обновить Matrix") panel_exec --update ;;
             "Публичные порты") panel_public_ports ;;
+            "Адреса веб-интерфейсов") panel_web_addresses ;;
             "Установить мост Telegram") panel_bridge_install new ;;
             "Подключить мост Telegram к matrix-up") panel_bridge_install adopt ;;
             "Перевести мост Telegram на telegram-bridge-advanced") panel_bridge_install upgrade ;;
