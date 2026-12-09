@@ -13,11 +13,15 @@ import tempfile
 import time
 import unittest
 
+import yaml
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts/matrix_up.sh'
 PORTS = 'Что сделать с портами?'
 ADDRESSES = 'Адрес какого сервиса изменить?'
 HOME = 'Что сделать?'
+MAS_KEY = 'ab' * 32
+ADMIN_FIXTURE = 'FixtureValue2026'
 CONFIG = '''\
 matrix_domain: ui.test
 matrix_server_fqn_matrix: matrix.ui.test
@@ -37,6 +41,11 @@ matrix_ketesa_path_prefix: /admin
 '''
 
 
+def matches_gum_version(output, version):
+    fields = output.split()
+    return len(fields) >= 3 and fields[:2] == ['gum', 'version'] and fields[2] in (version, 'v' + version)
+
+
 class PanelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -45,8 +54,8 @@ class PanelTest(unittest.TestCase):
             raise RuntimeError('Set GUM to the gum binary pinned in matrix_up.sh')
         cls.version = next(line.split('"')[1] for line in SCRIPT.read_text().splitlines()
                            if line.startswith('GUM_VERSION='))
-        installed = subprocess.check_output([gum, '--version'], text=True).split()
-        if 'v' + cls.version not in installed:
+        installed = subprocess.check_output([gum, '--version'], text=True)
+        if not matches_gum_version(installed, cls.version):
             raise RuntimeError(f'These tests require gum {cls.version}')
         # Пользователю root в пространстве имён может быть недоступен домашний каталог владельца репозитория.
         assets = tempfile.TemporaryDirectory(prefix='matrix-up-assets-')
@@ -61,11 +70,15 @@ class PanelTest(unittest.TestCase):
         self.socket = str(self.root / 'tmux.sock')
         self.addCleanup(self.tmux, 'kill-server', check=False)
         self.inventory = self.root / 'repo/inventory/host_vars/matrix.ui.test/vars.yml'
+        self.hosts = self.root / 'repo/inventory/hosts'
+        self.config = self.root / 'config'
         self.inventory.parent.mkdir(parents=True)
         self.inventory.write_text(CONFIG)
         self.profile = self.root / 'profiles/matrix-up'
         self.profile.parent.mkdir()
-        (self.root / 'config').mkdir()
+        self.config.mkdir()
+        (self.root / 'ufw').mkdir()
+        (self.root / 'docker-dropin').mkdir()
         (self.root / 'passwd').write_text('root:x:0:0:root:/root:/bin/bash\n')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
@@ -97,6 +110,8 @@ class PanelTest(unittest.TestCase):
                     '--ro-bind', str(self.root / 'passwd'), '/etc/passwd',
                     '--bind', str(self.root / 'repo'), '/root/matrix-docker-ansible-deploy',
                     '--bind', str(self.root / 'config'), '/etc/matrix_up',
+                    '--bind', str(self.root / 'ufw'), '/etc/ufw',
+                    '--bind', str(self.root / 'docker-dropin'), '/etc/systemd/system/docker.service.d',
                     '--bind', str(self.profile.parent), '/etc/ufw/applications.d',
                     '--ro-bind', str(self.bin), '/fixture-bin',
                     '--ro-bind', str(self.gum), f'/usr/local/lib/matrix_up/gum-{self.version}/gum',
@@ -176,8 +191,8 @@ class PanelTest(unittest.TestCase):
         self.assertNotIn('https://element.ui.test/', self.screen())
 
     def test_plain_reinstall_stays_plain(self):
-        (self.root / 'config/matrix.env').write_text(''.join(
-            f'{key}="fixture"\n' for key in ('GENERIC_SECRET', 'DB_PASSWORD', 'COTURN_SECRET', 'MAS_ENC_KEY')))
+        (self.config / 'matrix.env').write_text(f'MAS_ENC_KEY="{MAS_KEY}"\n' + ''.join(
+            f'{key}="fixture"\n' for key in ('GENERIC_SECRET', 'DB_PASSWORD', 'COTURN_SECRET')))
         self.start('--plain')
         self.see(HOME, 'Номер пункта:')
         self.key('8', 'Enter')
@@ -185,7 +200,7 @@ class PanelTest(unittest.TestCase):
         self.key('C-c')
         self.see('EXIT=130')
 
-    def test_reinstall_preserves_addresses_and_shows_summary(self):
+    def prepare_reinstall(self):
         repo = self.root / 'repo'
         (repo / '.git').mkdir()
         defaults = repo / 'group_vars/matrix_servers'
@@ -195,15 +210,17 @@ class PanelTest(unittest.TestCase):
                             "matrix_playbook_ssl_enabled: true\n"
                             "matrix_homeserver_url: 'https://{{ matrix_server_fqn_matrix }}'\n")
         original = CONFIG.replace("'{{ matrix_server_fqn_matrix }}'", 'ketesa.ui.test') + (
-            'matrix_server_fqn_element: fallback.ui.test\n')
+            'matrix_server_fqn_element: fallback.ui.test\n'
+            'your_ip: 192.0.2.3\ncoturn_hostname: turn.ui.test\nmatrix_element_call_hostname: call.ui.test\n'
+            'ntfy_hostname: ntfy.ui.test\ntraefik_config_certificatesResolvers_acme_email: fixture@ui.test\n'
+            'matrix_homeserver_generic_secret_key: "fixture"\ncoturn_turn_static_auth_secret: "fixture"\n'
+            f'matrix_authentication_service_config_secrets_encryption: "{MAS_KEY}"\n'
+            'postgres_connection_password: |-\n  test\'s "quoted" $value\\path\n')
         self.inventory.write_text(original)
-        # Восстанавливаем адреса из inventory. Старый ответ мастера о пути Element пропускаем.
-        answers = {'YOUR_IP': '192.0.2.3', 'DOMAIN_COTURN': 'turn.ui.test', 'DOMAIN_CALL': 'call.ui.test',
-                   'DOMAIN_NTFY': 'ntfy.ui.test', 'ADMIN_EMAIL': 'fixture@ui.test', 'TG_BRIDGE': 'none',
-                   'ELEMENT_WEB_PATH_PREFIX': '/legacy'}
-        for key in ('GENERIC_SECRET', 'DB_PASSWORD', 'COTURN_SECRET', 'MAS_ENC_KEY'):
-            answers[key] = 'fixture'
-        (self.root / 'config/matrix.env').write_text(''.join(f'{k}="{v}"\n' for k, v in answers.items()))
+        self.hosts.write_text('[matrix_servers]\nmatrix.ui.test ansible_connection=local # сохранить\n'
+                              '[monitoring]\nmonitor.ui.test\n')
+        # Секреты и адреса берём из inventory, как на сервере без сохранённых ответов мастера.
+        (self.config / 'matrix.env').write_text('TG_BRIDGE="none"\nELEMENT_WEB_PATH_PREFIX="/legacy"\n')
         shutil.copy(SCRIPT.parents[1] / 'configs/vars.yml', self.bin / 'vars.yml')
         self.stub('curl', 'test "$3" = "-o" && cp /fixture-bin/vars.yml "$4"')
         self.stub('swapon', 'echo /swapfile')
@@ -211,23 +228,236 @@ class PanelTest(unittest.TestCase):
         for name in ('apt-get', 'add-apt-repository', 'just', 'docker'):
             self.stub(name, 'exit 0')
         self.firewall_commands()
+        return original
+
+    def run_reinstall(self):
         self.start('--install', '--plain', size=(140, 50))
         self.see('Логин админа')
         self.key('Enter')
         self.see('Пароль админа (от 12 символов')
-        self.type_text('FixtureValue2026')
+        self.type_text(ADMIN_FIXTURE)
         self.key('Enter')
         self.see('номер — исправить')
         self.key('Enter')
+
+    def test_reinstall_preserves_addresses_and_shows_summary(self):
+        original = self.prepare_reinstall()
+        hosts = self.hosts.read_bytes()
+        self.run_reinstall()
         self.see('Установка завершена!', 'https://element.ui.test/', 'https://ketesa.ui.test/admin/',
                  'Админка Element Admin: не установлена', 'EXIT=0')
         saved = self.inventory.read_text()
         self.assertIn('matrix_server_fqn_element: "element.ui.test"', saved)
         self.assertIn('matrix_element_admin_hostname: "admin.ui.test"', saved)
         self.assertNotIn('/legacy', saved)
+        values = yaml.safe_load(saved)
+        self.assertEqual(values['postgres_connection_password'], yaml.safe_load(original)['postgres_connection_password'])
+        self.assertEqual(values['matrix_authentication_service_config_secrets_encryption'], MAS_KEY)
+        self.assertEqual(self.hosts.read_bytes(), hosts)
         self.assertEqual(next(self.inventory.parent.glob('vars.yml.bak-*')).read_text(), original)
         pin = next(line.split('"')[1] for line in SCRIPT.read_text().splitlines() if line.startswith('PLAYBOOK_COMMIT='))
         self.assertIn('checkout -q ' + pin, (self.root / 'config/checkout').read_text())
+
+    def test_failed_template_download_preserves_inventory(self):
+        original = self.prepare_reinstall()
+        hosts = self.hosts.read_bytes() + b'[telegram_bridge_servers]\nbridge ansible_host=bridge.ui.test\n'
+        self.hosts.write_bytes(hosts)
+        self.stub('curl', 'exit 22')
+        self.run_reinstall()
+        self.see('не удалось скачать', 'EXIT=1')
+        self.assertEqual(self.hosts.read_bytes(), hosts)
+        self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_incomplete_template_preserves_both_files(self):
+        original = self.prepare_reinstall()
+        hosts = self.hosts.read_bytes()
+        (self.bin / 'vars.yml').write_text('matrix_domain: ui.test\n')
+        self.run_reinstall()
+        self.see('Шаблон не сохранил обязательные параметры', 'EXIT=1')
+        self.assertEqual(self.hosts.read_bytes(), hosts)
+        self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_remote_reinstall_keeps_custom_inventory(self):
+        self.prepare_reinstall()
+        hosts = self.hosts.read_bytes() + (
+            '[telegram_bridge_servers] # своя группа\n'
+            'eu ansible_host=bridge.ui.test ansible_port=2222 my_setting=yes\n'
+            '[extra:vars] # сохранить переменные группы\nmonitor=true\n'
+        ).encode()
+        self.hosts.write_bytes(hosts)
+        (self.config / 'matrix.env').write_text('TG_BRIDGE="remote"\nTG_API_ID="12345"\n'
+                                               'TG_API_HASH="' + 'a' * 32 + '"\n'
+                                               'TG_ENCRYPTION="false"\nTG_DIRECT_MEDIA="false"\n')
+        (self.root / 'repo/telegram-advanced/.git').mkdir(parents=True)
+        self.stub('ssh-keygen', 'exit 0')
+        self.stub('ssh', 'echo new')
+        self.stub('ansible-playbook', '''echo "$*" >> /etc/matrix_up/ansible.calls
+case "$*" in *telegram-advanced/site.yml*)
+    mkdir -p /opt/matrix-telegram-wsproxy
+    echo fixture > /opt/matrix-telegram-wsproxy/registration.yaml;;
+esac''')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertEqual(self.hosts.read_bytes(), hosts)
+        self.assertIn('telegram-advanced/site.yml', (self.config / 'ansible.calls').read_text())
+        self.assertEqual(yaml.safe_load(self.inventory.read_text())['telegram_api_id'], 12345)
+
+    def test_unreadable_secret_stops_reinstall(self):
+        self.prepare_reinstall()
+        original = self.inventory.read_text().split('postgres_connection_password:')[0] + (
+            'postgres_connection_password: !vault |\n  opaque-test-data\n')
+        self.inventory.write_text(original)
+        (self.config / 'matrix.env').write_text('')
+        self.start('--install', '--plain')
+        self.see('значение DB_PASSWORD не найдено', 'EXIT=1')
+        self.assertNotIn('DB_PASSWORD=', (self.config / 'matrix.env').read_text())
+        self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_registration_password_passed_privately(self):
+        self.prepare_reinstall()
+        self.stub('python3', f'''for arg do
+    if [ "$arg" = "{ADMIN_FIXTURE}" ]; then touch /etc/matrix_up/password-in-argv; fi
+done
+exec /usr/bin/python3 "$@"''')
+        self.stub('ansible-playbook', f'''case "$*" in *--tags=register-user*)
+    for arg do
+        case "$arg" in @*) file=${{arg#@}};; esac
+    done
+    /usr/bin/python3 - "$file" <<'PY' || exit 1
+import json, stat, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+expected = dict(username="admin", password="{ADMIN_FIXTURE}", admin="yes")
+if json.loads(path.read_text()) != expected or stat.S_IMODE(path.stat().st_mode) != 0o600:
+    sys.exit(1)
+PY
+    touch /etc/matrix_up/registration-ok
+esac''')
+        self.run_reinstall()
+        self.see('Установка завершена!', 'EXIT=0')
+        self.assertTrue((self.config / 'registration-ok').exists())
+        self.assertFalse((self.config / 'password-in-argv').exists())
+
+    def test_uninstall_local_bridge_keeps_double_puppeting(self):
+        self.inventory.write_text(CONFIG + '# >>> matrix-up: мост Telegram\n'
+                                  'matrix_bridge_mautrix_telegram_enabled: true\n'
+                                  'matrix_appservice_double_puppet_enabled: true\n'
+                                  '# <<< matrix-up: мост Telegram\n')
+        self.start()
+        self.see(HOME, '> Обновить состояние')
+        self.select('Удалить мост Telegram')
+        self.see('Удалить мост Telegram с этого сервера?', '> Нет')
+        self.select('Да')
+        self.see('Удалить и данные моста', '> Нет')
+        self.select('Нет')
+        self.see(HOME, 'Мост Telegram удалён')
+        saved = yaml.safe_load(self.inventory.read_text())
+        self.assertIs(saved['matrix_appservice_double_puppet_enabled'], True)
+        self.assertFalse(saved.get('matrix_bridge_mautrix_telegram_enabled'))
+        self.assertIn('--tags=setup-all,start', (self.config / 'ansible.calls').read_text())
+
+    def test_enabling_admin_rechecks_saved_address(self):
+        original = CONFIG.replace('path_prefix: /old', 'path_prefix: /').replace('admin.ui.test', 'element.ui.test')
+        self.inventory.write_text(original)
+        self.start()
+        self.see(HOME, '> Обновить состояние')
+        self.select('Установить админку Element Admin')
+        self.see(HOME, 'уже использует другой веб-интерфейс')
+        self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_enabling_admin_checks_entered_address(self):
+        original = CONFIG.replace('matrix_element_admin_hostname: admin.ui.test\n', '').replace(
+            'path_prefix: /old', 'path_prefix: /')
+        self.inventory.write_text(original)
+        self.start()
+        self.see(HOME, '> Обновить состояние')
+        self.select('Установить админку Element Admin')
+        self.replace_input('Поддомен для Element Admin', 'element.ui.test')
+        self.see(HOME, 'уже использует другой веб-интерфейс')
+        self.assertEqual(self.inventory.read_text(), original)
+        self.assertFalse((self.config / 'ansible.calls').exists())
+
+    def test_move_element_preserves_other_service_domains(self):
+        defaults = self.root / 'repo/group_vars/matrix_servers'
+        defaults.parent.mkdir()
+        defaults.write_text('matrix_client_element_hostname: "{{ matrix_server_fqn_element }}"\n'
+                            'matrix_element_admin_hostname: "admin.{{ matrix_server_fqn_element }}"\n'
+                            'matrix_element_call_hostname: "call.{{ matrix_server_fqn_element }}"\n')
+        original = CONFIG.replace('matrix_client_element_hostname: element.ui.test',
+                                  'matrix_server_fqn_element: element.ui.test')
+        self.inventory.write_text(original.replace('matrix_element_admin_hostname: admin.ui.test\n', ''))
+        self.start()
+        self.address('Element Web')
+        self.replace_input('Домен Element Web', 'chat.ui.test')
+        self.see('https://chat.ui.test/', '> Нет')
+        self.select('Да')
+        self.see(HOME, 'Адрес Element Web применён')
+        values = yaml.safe_load(self.inventory.read_text())
+        self.assertEqual(values['matrix_server_fqn_element'], 'chat.ui.test')
+        self.assertEqual(values['matrix_element_admin_hostname'], 'admin.element.ui.test')
+        self.assertEqual(values['matrix_element_call_hostname'], 'call.element.ui.test')
+
+    def test_update_selects_latest_compatible_stable_tag(self):
+        tag = next(line.split('"')[1] for line in SCRIPT.read_text().splitlines() if line.startswith('RELEASE_TAG='))
+        major, minor, patch = map(int, tag[1:].split('.'))
+        latest = f'v{major}.{minor}.{patch + 10}'
+        tags = [latest, f'v{major + 1}.0.0', f'v{major}.{minor}.{patch + 1}', latest + '-rc1', tag]
+        self.stub('git', "printf 'fixture refs/tags/%s\\n' " + ' '.join(tags))
+        self.stub('curl', 'echo "$2" > /etc/matrix_up/requested-url; exit 22')
+        (self.root / 'repo/.git').mkdir()
+        for name in ('docker', 'just'):
+            self.stub(name, 'exit 0')
+        self.start('--update', '--plain')
+        self.see('Обновление завершено!', 'EXIT=0')
+        self.assertTrue((self.config / 'requested-url').read_text().strip().endswith(f'/{latest}/scripts/matrix_up.sh'))
+
+    def test_ufw_error_restores_profile_and_active_rules(self):
+        self.firewall_commands()
+        profile = '[Matrix-Public]\nports=80,443/tcp\n'
+        self.profile.write_text(profile)
+        rules = self.config / 'docker-firewall.nft'
+        rules.write_text('original nft rules\n')
+        user_rules = self.root / 'ufw/user.rules'
+        user_rules.write_text('original ufw rules\n')
+        self.stub('ufw', '''case "$*" in
+    status) echo 'Status: active';;
+    allow*) echo changed > /etc/ufw/user.rules;;
+    'app update Matrix-Public') exit 24;;
+    reload) cp /etc/ufw/user.rules /etc/matrix_up/ufw-live;;
+esac''')
+        self.start()
+        self.ports()
+        self.select('Изменить TCP')
+        self.replace_input('TCP:', '443')
+        self.see('Черновик', '> Изменить TCP')
+        self.select('Применить')
+        self.see('EXIT=24')
+        self.assertEqual(self.profile.read_text(), profile)
+        self.assertEqual(user_rules.read_text(), 'original ufw rules\n')
+        self.assertEqual((self.config / 'ufw-live').read_text(), user_rules.read_text())
+        self.assertEqual(rules.read_text(), 'original nft rules\n')
+        self.assertFalse(any(c.startswith('-f ') for c in (self.config / 'nft.calls').read_text().splitlines()))
+
+    def test_nft_error_restores_first_install_and_can_retry(self):
+        self.firewall_commands()
+        self.stub('nft', 'case "$1" in -f) exit 25;; esac')
+        self.start('--firewall')
+        self.see('EXIT=25')
+        self.assertFalse(self.profile.exists())
+        self.assertFalse((self.config / 'docker-firewall.nft').exists())
+        self.assertFalse((self.root / 'docker-dropin/matrix-up-firewall.conf').exists())
+        self.assertIn('--force disable', (self.config / 'ufw.calls').read_text().splitlines())
+        self.tmux('kill-server')
+        self.firewall_commands()
+        self.start('--firewall')
+        self.see('EXIT=0')
+        self.assertTrue(self.profile.exists())
+        self.assertTrue((self.config / 'docker-firewall.nft').exists())
+        self.assertEqual((self.config / 'nft.calls').read_text().splitlines()[-1], '-f /etc/matrix_up/docker-firewall.nft')
 
     def test_ketesa_validation_and_back_from_preview(self):
         self.start()
@@ -298,8 +528,9 @@ class PanelTest(unittest.TestCase):
         # Записываем вызовы команд. На тестовой ВМ правила применяют настоящие UFW и nft.
         self.stub('ip', 'case "$*" in "-4 route show default") echo "default dev eth0";; esac')
         self.stub('systemctl', 'case "$1" in is-active) exit 3;; esac')
-        for name in ('ufw', 'nft'):
-            self.stub(name, f'echo "$*" >> /etc/matrix_up/{name}.calls')
+        self.stub('ufw', 'echo "$*" >> /etc/matrix_up/ufw.calls\n'
+                         'case "$1" in status) echo "Status: inactive";; esac')
+        self.stub('nft', 'echo "$*" >> /etc/matrix_up/nft.calls')
 
     def test_firewall_apply_and_reopen(self):
         self.firewall_commands()
@@ -320,7 +551,10 @@ class PanelTest(unittest.TestCase):
         self.assertIn('udp ct original proto-dst { 3478 }', rules)
         self.assertIn('counter drop', rules)
         self.assertIn('app update Matrix-Public', (config / 'ufw.calls').read_text())
-        self.assertIn('-f /etc/matrix_up/docker-firewall.nft', (config / 'nft.calls').read_text())
+        nft_calls = (config / 'nft.calls').read_text().splitlines()
+        self.assertEqual(len(nft_calls), 2)
+        self.assertRegex(nft_calls[0], r'^--check -f /tmp/[^ ]+/docker-firewall\.nft$')
+        self.assertEqual(nft_calls[1], '-f /etc/matrix_up/docker-firewall.nft')
         self.ports()
         self.see('Сохранённый профиль', '443,5000:5010', 'UDP  3478')
         self.key('Escape')
@@ -341,6 +575,22 @@ class PanelTest(unittest.TestCase):
         self.select('Публичные порты')
         self.see(HOME, 'Некорректный диапазон или порт: 65536')
         self.assertEqual(self.profile.read_text(), '[Matrix-Public]\nports=65536/tcp\n')
+
+    def test_cached_gum_accepts_both_exact_version_formats(self):
+        shutil.copy(self.gum, self.bin / 'real-gum')
+        for prefix in ('', 'v'):
+            with self.subTest(prefix=prefix):
+                message = f'gum version {prefix}{self.version} (fixture)'
+                self.assertTrue(matches_gum_version(message, self.version))
+                self.assertFalse(matches_gum_version(message, self.version + '0'))
+                self.stub('cached-gum', f'if [ "$1" = --version ]; then echo "{message}"; exit; fi\n'
+                                        'exec /fixture-bin/real-gum "$@"')
+                self.gum = self.bin / 'cached-gum'
+                self.start()
+                self.see(HOME, '> Обновить состояние')
+                self.key('Escape')
+                self.see('EXIT=0')
+                self.tmux('kill-server')
 
     def test_ctrl_c_main_menu(self):
         self.start()
@@ -386,6 +636,10 @@ class PanelTest(unittest.TestCase):
         self.select('Да')
         self.see(HOME, 'Адрес Element Web применён: https://chat.ui.test/')
         self.assertEqual(next(self.inventory.parent.glob('vars.yml.bak-*')).read_text(), CONFIG)
+        values = yaml.safe_load(self.inventory.read_text())
+        self.assertEqual(values['matrix_client_element_hostname'], 'chat.ui.test')
+        self.assertEqual(values['matrix_server_fqn_element'], 'chat.ui.test')
+        self.assertEqual(values['matrix_client_element_path_prefix'], '/')
         self.assertIn('DOMAIN_WEB_CLIENT="chat.ui.test"', (self.root / 'config/matrix.env').read_text())
         self.assertIn('--tags=install-all,start', (self.root / 'config/ansible.calls').read_text())
 

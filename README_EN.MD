@@ -62,7 +62,7 @@ Enable **encryption** to encrypt new direct chats on the Matrix side. In these r
 
 To move Ketesa to `https://ketesa.example.org/`, point the subdomain at the server. In `sudo matrix-up`, open **Адреса веб-интерфейсов → Ketesa** (Web interface addresses → Ketesa). Enter `ketesa.example.org` and the path `/`. Review the URL and confirm. The panel saves the settings and runs the playbook. If Ketesa is disabled, the panel saves the address for the next time you enable it.
 
-For Element Web and Element Admin, this menu asks only for the domain. If Element Web already runs under a subpath, the panel shows the current path and the new address at the domain root (`/`). The move takes effect when you confirm. The panel backs up `vars.yml` before editing it.
+For Element Web and Element Admin, this menu asks only for the domain. If Element Web already runs under a subpath, the panel shows the current path and the new address at the domain root (`/`). The move takes effect when you confirm. Moving Element Web also updates the base domain used in Synapse email links and the map style URL. When enabling Ketesa or Element Admin, the panel checks that another web interface is not using the selected address. The panel backs up `vars.yml` before editing it.
 
 | Task | Command | What it does |
 |---|---|---|
@@ -72,6 +72,8 @@ For Element Web and Element Admin, this menu asks only for the domain. If Elemen
 | Change settings and reinstall | `sudo matrix-up --install` | Recreates `vars.yml` from the template. Saves the previous file and its manual edits alongside it as `vars.yml.bak-DATE`. |
 
 **Already running Matrix?** If an older installation has no `matrix-up` command, run the download and install command above. When the script finds the existing playbook configuration, it opens the control panel in your terminal. You can switch a local upstream mautrix-telegram bridge to the fork and keep its database and login, or bring a manually installed VPS bridge using wsproxy under the panel's management. Removing a managed bridge leaves the Matrix rooms in place and gives you the option to keep the bridge database and sessions.
+
+During reinstallation, the wizard prepares both `vars.yml` and `inventory/hosts` before replacing them. It preserves additional inventory groups and saves a `hosts.bak-*` copy alongside the inventory when it changes the file. The Telegram bridge group follows the selected installation mode. If an existing secret comes from Ansible Vault or a template, enter its current value in `/etc/matrix_up/matrix.env` before reinstalling.
 
 **What an update changes.** The `--update` command runs without prompts. It uses the existing `vars.yml` and updates the playbook to the tested revision if the installed one is older. It can update individual playbook, proxy and bridge image settings. Installer release `v1.3.3` uses bridge image `v0.2611.0-adv.3` for new installations. Earlier pinned releases of the official `v0.2611.0-adv.N` image move to this version, keeping the database and sessions. The floating `v0.2611.0-adv` tag updates on pull. Source builds and custom images keep their settings. [Release history](https://github.com/kryptonmourog/matrix-instruction-and-configs/releases)
 

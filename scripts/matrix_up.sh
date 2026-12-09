@@ -230,7 +230,9 @@ ui_init() {
         fi
     fi
     chmod 600 "$LOG_FILE" 2> /dev/null || true
-    if "$GUM_DIR/gum" --version 2> /dev/null | grep -q "v$GUM_VERSION"; then
+    if "$GUM_DIR/gum" --version 2> /dev/null | awk -v version="$GUM_VERSION" '
+        $1 == "gum" && $2 == "version" && ($3 == version || $3 == "v" version) { found=1 }
+        END { exit !found }'; then
         GUM="$GUM_DIR/gum"
     else
         printf 'Загружаем интерфейс (gum %s)...' "$GUM_VERSION" >&9
@@ -615,6 +617,7 @@ find_repo_dir() {
 
 # Переносит значения и секреты из vars.yml прошлой установки в .env (только отсутствующие в .env).
 # Без этого повторный запуск сгенерировал бы новые пароль БД и ключи и сломал бы Postgres и MAS.
+EXISTING_MATRIX_HOST=""
 import_existing_vars() {
     local files=() existing key value
     if compgen -G "$REPO_DIR/inventory/host_vars/*/vars.yml" > /dev/null; then
@@ -627,15 +630,29 @@ import_existing_vars() {
         return 0
     fi
     existing="${files[0]}"
+    EXISTING_MATRIX_HOST="$(basename "$(dirname "$existing")")"
     command -v python3 > /dev/null 2>&1 || die "найдена прошлая установка ($existing), но для переноса её настроек нужен python3"
 
     ui_section "Найдена прошлая установка"
     note "$existing"
     note "Её домены и секреты переносятся в $ENV_FILE, пароль БД и ключи не изменятся."
     local imported="$WORK_DIR/imported.tsv"
-    python3 - "$existing" > "$imported" <<'PY' || die "не удалось прочитать $existing"
-import re
+    python3 - "$existing" > "$imported" <<'PY' || die "не удалось прочитать $existing. Проверьте YAML и наличие python3-yaml"
 import sys
+import yaml
+
+class InventoryLoader(yaml.SafeLoader):
+    pass
+
+# Теги Ansible, например !vault, обрабатывает сам Ansible. Их содержимое не импортируем.
+InventoryLoader.add_constructor(None, lambda loader, node: None)
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        settings = yaml.load(stream, Loader=InventoryLoader)
+except (OSError, ValueError, yaml.YAMLError):
+    sys.exit(1)
+if not isinstance(settings, dict):
+    sys.exit(1)
 
 mapping = {
     "your_ip": "YOUR_IP",
@@ -666,33 +683,26 @@ mapping = {
     "matrix_admin": "TG_ADMIN",
 }
 toggles = {"KETESA_ENABLED", "ELEMENT_ADMIN_ENABLED", "TG_ENCRYPTION", "TG_DIRECT_MEDIA"}
-line_re = re.compile(r"""^([A-Za-z_][A-Za-z0-9_]*):\s*(?:"([^"]*)"|'([^']*)'|([^\s#]+))""")
 found = {}
-uses_proxy = False
-with open(sys.argv[1], encoding="utf-8") as f:
-    for line in f:
-        m = line_re.match(line)
-        if not m:
+for key, field in mapping.items():
+    value = settings.get(key)
+    if field in toggles:
+        value = str(value).lower()
+        if value not in ("true", "yes", "on", "1", "false", "no", "off", "0"):
             continue
-        key = m.group(1)
-        value = next((g for g in m.groups()[1:] if g is not None), "")
-        if key == "your_proxy_http_proxy" and value:
-            uses_proxy = True
-        if key in mapping and value and "{{" not in value and "$" not in value and '"' not in value:
-            if mapping[key] in toggles:
-                value = "true" if value.lower() in ("true", "yes", "on") else "false"
-            # Домен, заданный для роли, имеет приоритет над основным доменом в плейбуке.
-            if key == "matrix_server_fqn_element":
-                found.setdefault("DOMAIN_WEB_CLIENT", value)
-            else:
-                found[mapping[key]] = value
-found["NEED_XRAY"] = "yes" if uses_proxy else "no"
-# Мост: на этом сервере (встроенная роль) или на отдельном (роль telegram-advanced)
-with open(sys.argv[1], encoding="utf-8") as f:
-    text = f.read()
-if re.search(r"^matrix_bridge_mautrix_telegram_enabled:\s*true", text, re.M):
+        value = "true" if value in ("true", "yes", "on", "1") else "false"
+    elif field == "TG_API_ID" and type(value) is int:
+        value = str(value)
+    if not isinstance(value, str) or not value or not value.isprintable():
+        continue
+    if any(mark in value for mark in ("{{", "{%", "{#")):
+        continue
+    found[field] = value
+
+found["NEED_XRAY"] = "yes" if settings.get("your_proxy_http_proxy") else "no"
+if str(settings.get("matrix_bridge_mautrix_telegram_enabled")).lower() in ("true", "yes", "on", "1"):
     found["TG_BRIDGE"] = "local"
-elif re.search(r"^telegram_api_id:\s*[1-9]", text, re.M):
+elif str(settings.get("telegram_api_id", "")).isdigit():
     found["TG_BRIDGE"] = "remote"
 for key, value in found.items():
     print(f"{key}\t{value}")
@@ -706,7 +716,7 @@ PY
 
     # Адрес отдельного сервера моста - из inventory/hosts
     local hosts="$REPO_DIR/inventory/hosts"
-    if [ -f "$hosts" ] && grep -qE '^\[telegram_bridge_servers\][[:space:]]*$' "$hosts"; then
+    if [ -f "$hosts" ] && grep -qE '^[[:space:]]*\[telegram_bridge_servers\][[:space:]]*([#;].*)?$' "$hosts"; then
         value="$(bridge_inventory_value "$hosts" ansible_host)"
         [ -n "$(env_get TG_HOST)" ] || [ -z "$value" ] || env_set TG_HOST "$value"
         value="$(bridge_inventory_value "$hosts" ansible_port)"
@@ -1200,7 +1210,7 @@ install_base() {
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get upgrade -y
-    apt-get install -y curl git python3 python3-pip wget ufw openssl software-properties-common
+    apt-get install -y curl git python3 python3-yaml python3-pip wget ufw openssl software-properties-common
 }
 
 setup_swap() {
@@ -1381,25 +1391,143 @@ clone_playbook() {
 
 # ---------- шаг 5: inventory и vars.yml из шаблона ----------
 
+# Сохраняем остальные разделы INI-файла, включая переменные узлов и групп.
+prepare_matrix_hosts() {
+    python3 - "$1" "$DOMAIN_MATRIX" "$EXISTING_MATRIX_HOST" <<'PY'
+import re
+import shlex
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+domain, previous = sys.argv[2:]
+lines = path.read_bytes().decode().splitlines(keepends=True)
+section = ""
+header = None
+hosts = []
+for i, line in enumerate(lines):
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("#", ";")):
+        continue
+    group = re.fullmatch(r"\[([^]]+)\]\s*(?:[#;].*)?", stripped)
+    if group:
+        section = group[1]
+        if section == "matrix_servers":
+            header = i
+        continue
+    if section == "matrix_servers:children":
+        sys.exit("Установщик рассчитан на один сервер Matrix. Проверьте дочерние группы в inventory/hosts.")
+    if section == "matrix_servers":
+        hosts.append((i, stripped.split()[0]))
+
+if hosts:
+    if len(hosts) != 1 or hosts[0][1] not in (domain, previous):
+        sys.exit("Не удалось однозначно определить локальный сервер в группе matrix_servers.")
+    index, name = hosts[0]
+    try:
+        options = dict(word.split("=", 1) for word in shlex.split(lines[index], comments=True)[1:] if "=" in word)
+    except ValueError:
+        sys.exit("Не удалось прочитать параметры локального сервера в inventory/hosts.")
+    # Пакеты ОС, Docker и UFW подготовлены на этом сервере. Плейбук должен работать здесь же.
+    entry = domain
+    if options.get("ansible_connection") != "local" and options.get("ansible_host") not in ("127.0.0.1", "::1", "localhost"):
+        if "ansible_connection" in options or "ansible_host" in options:
+            sys.exit("Сервер в inventory/hosts не использует локальное подключение. Проверьте адрес перед установкой.")
+        entry += " ansible_connection=local"
+    lines[index] = lines[index].replace(name, entry, 1)
+else:
+    entry = f"{domain} ansible_host=127.0.0.1 ansible_connection=local\n"
+    if header is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines.append("\n")
+        lines.extend(["[matrix_servers]\n", entry])
+    else:
+        if not lines[header].endswith("\n"):
+            lines[header] += "\n"
+        lines.insert(header + 1, entry)
+path.write_bytes("".join(lines).encode())
+PY
+}
+
+# Перед заменой готовим оба файла на тех файловых системах, где они будут храниться.
+publish_inventory() {
+    python3 - "$WORK_DIR" "$1" "$2" <<'PY'
+import contextlib
+import datetime
+import fcntl
+import os
+import shutil
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+work = Path(sys.argv[1])
+targets = {name: Path(path).resolve() for name, path in zip(("hosts", "vars.yml"), sys.argv[2:])}
+pending = []
+committed = []
+with contextlib.ExitStack() as stack:
+    for directory in sorted({target.parent for target in targets.values()}):
+        directory.mkdir(parents=True, exist_ok=True)
+        fd = os.open(directory, os.O_RDONLY)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    for name, target in targets.items():
+        original = work / (name + ".original")
+        before = original.read_bytes() if original.exists() else None
+        if before != (target.read_bytes() if target.exists() else None):
+            sys.exit(f"{target} изменился во время подготовки. Повторите установку.")
+        data = (work / name).read_bytes()
+        if data == before:
+            continue
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".matrix-up-", delete=False) as staged:
+            stack.callback(Path(staged.name).unlink, missing_ok=True)
+            staged.write(data)
+            if target.exists():
+                attrs = target.stat()
+                os.fchown(staged.fileno(), attrs.st_uid, attrs.st_gid)
+                if name == "hosts":
+                    os.fchmod(staged.fileno(), stat.S_IMODE(attrs.st_mode))
+        backup = None
+        if before is not None:
+            prefix = target.name + datetime.datetime.now().strftime(".bak-%Y%m%d-%H%M%S-")
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=prefix, delete=False) as copy:
+                backup = copy.name
+                os.fchown(copy.fileno(), attrs.st_uid, attrs.st_gid)
+            shutil.copy2(target, backup)
+            print(f"Прошлый {name} сохранён: {backup}")
+        pending.append((target, staged.name, backup))
+    try:
+        for target, staged, backup in pending:
+            os.replace(staged, target)
+            committed.append((target, backup))
+    except BaseException:
+        for target, backup in reversed(committed):
+            if backup is None:
+                target.unlink()
+            else:
+                os.replace(backup, target)
+        raise
+PY
+}
+
 render_inventory() {
-    mkdir -p "inventory/host_vars/$DOMAIN_MATRIX"
-    printf '[matrix_servers]\n%s ansible_host=127.0.0.1 ansible_connection=local\n' "$DOMAIN_MATRIX" > inventory/hosts
-
+    local out="inventory/host_vars/$DOMAIN_MATRIX/vars.yml" hosts=inventory/hosts
     download "$RAW_BASE/configs/vars.yml" "$WORK_DIR/vars.yml.tpl"
-    local out="inventory/host_vars/$DOMAIN_MATRIX/vars.yml"
-
-    # Прошлый vars.yml (возможно, с ручными правками) сохраняем рядом
-    if [ -f "$out" ]; then
-        local backup
-        backup="$out.bak-$(date +%Y%m%d-%H%M%S)"
-        cp -p "$out" "$backup"
-        note "Прошлый vars.yml сохранён: $REPO_DIR/$backup"
+    if [ -f "$out" ]; then cp -p -- "$out" "$WORK_DIR/vars.yml.original"; fi
+    if [ -f "$hosts" ]; then
+        cp -p -- "$hosts" "$WORK_DIR/hosts.original"
+        cp -- "$WORK_DIR/hosts.original" "$WORK_DIR/hosts"
+    else
+        touch "$WORK_DIR/hosts"
     fi
-
-    python3 - "$WORK_DIR/vars.yml.tpl" "$ENV_FILE" "$out" "$NEED_XRAY" "$ELEMENT_ADMIN_ENABLED" <<'PY' || die "не удалось собрать vars.yml"
+    prepare_matrix_hosts "$WORK_DIR/hosts"
+    python3 - "$WORK_DIR/vars.yml.tpl" "$ENV_FILE" "$WORK_DIR/vars.yml" "$NEED_XRAY" "$ELEMENT_ADMIN_ENABLED" <<'PY' || die "не удалось собрать vars.yml"
 import json
 import re
 import sys
+
+import yaml
 
 template_path, env_path, out_path, need_xray, element_admin = sys.argv[1:6]
 
@@ -1424,11 +1552,12 @@ with open(template_path, encoding="utf-8") as f:
             kept.append(line)
 
 text = "".join(kept)
-placeholder = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
-missing = sorted({name for name in placeholder.findall(text) if not values.get(name)})
+placeholder = re.compile(r"(['\"]?)\$\{([A-Z_][A-Z0-9_]*)\}\1")
+missing = sorted({m[2] for m in placeholder.finditer(text) if not values.get(m[2])})
 if missing:
     sys.exit("В файле параметров не заполнены переменные: " + ", ".join(missing))
-text = placeholder.sub(lambda m: values[m.group(1)], text)
+# Значения в кавычках подставляем как строки YAML, в том числе пароли с кавычками и обратной косой чертой.
+text = placeholder.sub(lambda m: json.dumps(values[m[2]]) if m[1] else values[m[2]], text)
 
 address_fields = {
     "KETESA_HOSTNAME": "matrix_ketesa_hostname",
@@ -1440,16 +1569,27 @@ for field, key in address_fields.items():
     if values.get(field):
         text += "\n" + key + ": " + json.dumps(values[field]) + "\n"
 
+try:
+    rendered = yaml.safe_load(text)
+except yaml.YAMLError:
+    sys.exit("После подстановки параметров шаблон содержит некорректный YAML.")
+required = {"matrix_domain": "DOMAIN", "matrix_homeserver_generic_secret_key": "GENERIC_SECRET",
+            "postgres_connection_password": "DB_PASSWORD", "coturn_turn_static_auth_secret": "COTURN_SECRET",
+            "matrix_authentication_service_config_secrets_encryption": "MAS_ENC_KEY"}
+if not isinstance(rendered, dict) or any(rendered.get(k) != values[v] for k, v in required.items()):
+    sys.exit("Шаблон не сохранил обязательные параметры установки.")
+
 with open(out_path, "w", encoding="utf-8") as f:
     f.write(text)
 PY
-    chmod 600 "$out"
-
-    # Мост Telegram: блок настроек в vars.yml и сервер моста в inventory
     if [ "$TG_BRIDGE" = local ] || [ "$TG_BRIDGE" = remote ]; then
-        BRIDGE_VARS_FILE="$out"
-        bridge_prepare_vars
+        local BRIDGE_VARS_FILE="$WORK_DIR/vars.yml"
+        bridge_prepare_vars "$WORK_DIR/hosts"
     fi
+    if [ "$TG_BRIDGE" != remote ] && grep -qE '^[[:space:]]*\[telegram_bridge_servers\][[:space:]]*([#;].*)?$' "$WORK_DIR/hosts"; then
+        bridge_inventory "$WORK_DIR/hosts" remove
+    fi
+    publish_inventory "$hosts" "$out"
 }
 
 # ---------- шаг 6: firewall ----------
@@ -1626,48 +1766,83 @@ setup_firewall() {
     if [ -n "$original" ] && { [ -e "$profile" ] || [ -e "$original" ]; }; then
         cmp -s "$profile" "$original" || die "профиль изменился после открытия панели. Открой «Публичные порты» заново."
     fi
-    if ! cmp -s "$candidate" "$profile"; then
-        install -m 644 "$candidate" "$profile.new"
-        mv -fT "$profile.new" "$profile"
-    fi
-    if ! ufw app info Matrix-Public >/dev/null; then
-        if [ -n "$original" ]; then
-            if [ -f "$original" ]; then
-                install -m 644 "$original" "$profile.new"
-                mv -fT "$profile.new" "$profile"
-            else
-                rm -f -- "$profile"
-            fi
-        fi
-        die "UFW не смог прочитать профиль Matrix-Public"
-    fi
     ssh_ports="$(detect_ssh_ports || true)"
     [ -n "$ssh_ports" ] || ssh_ports=22
-    for port in $ssh_ports; do
-        ufw allow "$port/tcp"
-    done
-    note "SSH: открыт порт $(printf '%s\n' "$ssh_ports" | paste -sd, -)"
-    ufw app update Matrix-Public
-    ufw allow Matrix-Public
-    if [ "$NEED_XRAY" = yes ]; then
-        ufw allow from 172.16.0.0/12 to any port 10808 proto tcp
-        ufw allow from 172.16.0.0/12 to any port "$PROXY_PORT" proto tcp
-    fi
-    ufw --force enable
+    (
+        # К моменту вызова EXIT локальные переменные функции уже могут выйти из области видимости.
+        # Храним копию файлов и признаки выполненных шагов в дочерней оболочке до конца отката.
+        fw_reloading=no
+        fw_enabling=no
+        fw_files=("$profile" /etc/ufw/user.rules /etc/ufw/user6.rules /etc/ufw/ufw.conf
+                     "$rules" "$dropin/matrix-up-firewall.conf")
+        fw_snapshot="$(mktemp -d "$WORK_DIR/firewall.XXXXXX")"
+        fw_status="$(LC_ALL=C ufw status)"
+        case "${fw_status%%$'\n'*}" in
+            "Status: active" | "Status: inactive") ;;
+            *) die "не удалось определить исходное состояние UFW" ;;
+        esac
+        for file in "${fw_files[@]}"; do
+            if [ -e "$file" ]; then cp -p -- "$file" "$fw_snapshot/${file##*/}"; fi
+        done
 
-    # Загружаем правила до публикации портов Docker, в том числе при перезагрузке сервера.
-    install -m 600 "$WORK_DIR/docker-firewall.nft" "$rules.new"
-    mv -fT "$rules.new" "$rules"
-    install -d -m 755 "$dropin"
-    cat > "$dropin/matrix-up-firewall.conf.new" <<EOF
+        # Эту функцию вызывает обработчик EXIT дочерней оболочки.
+        # shellcheck disable=SC2317,SC2329
+        rollback_firewall() {
+            local rc=$? failed=0 file
+            [ "$rc" -ne 0 ] || return 0
+            if [[ "$fw_status" == "Status: inactive"* && "$fw_enabling" == yes ]]; then
+                ufw --force disable || failed=1
+            fi
+            for file in "${fw_files[@]}"; do
+                if [ -f "$fw_snapshot/${file##*/}" ]; then
+                    cp -p -- "$fw_snapshot/${file##*/}" "$file" || failed=1
+                else
+                    rm -f -- "$file" || failed=1
+                fi
+            done
+            if [[ "$fw_status" == "Status: active"* ]]; then ufw reload || failed=1; fi
+            if [ "$fw_reloading" = yes ]; then systemctl daemon-reload || failed=1; fi
+            if [ "$failed" -ne 0 ]; then
+                warn "Не удалось полностью восстановить firewall. Проверьте ufw status и nft list table inet matrix_up."
+            fi
+            return "$rc"
+        }
+        trap rollback_firewall EXIT
+        trap 'exit 130' INT TERM HUP
+        if ! cmp -s "$candidate" "$profile"; then
+            install -m 644 "$candidate" "$profile.new"
+            mv -fT "$profile.new" "$profile"
+        fi
+        ufw app info Matrix-Public >/dev/null || die "UFW не смог прочитать профиль Matrix-Public"
+        for port in $ssh_ports; do
+            ufw allow "$port/tcp"
+        done
+        ufw app update Matrix-Public
+        ufw allow Matrix-Public
+        if [ "$NEED_XRAY" = yes ]; then
+            ufw allow from 172.16.0.0/12 to any port 10808 proto tcp
+            ufw allow from 172.16.0.0/12 to any port "$PROXY_PORT" proto tcp
+        fi
+        fw_enabling=yes
+        ufw --force enable
+
+        # Загружаем правила до публикации портов Docker, в том числе при перезагрузке сервера.
+        install -m 600 "$WORK_DIR/docker-firewall.nft" "$rules.new"
+        mv -fT "$rules.new" "$rules"
+        install -d -m 755 "$dropin"
+        cat > "$dropin/matrix-up-firewall.conf.new" <<EOF
 [Unit]
 After=ufw.service nftables.service
 [Service]
 ExecStartPre=/usr/sbin/nft -f $rules
 EOF
-    mv -fT "$dropin/matrix-up-firewall.conf.new" "$dropin/matrix-up-firewall.conf"
-    systemctl daemon-reload
-    nft -f "$rules"
+        mv -fT "$dropin/matrix-up-firewall.conf.new" "$dropin/matrix-up-firewall.conf"
+        fw_reloading=yes
+        systemctl daemon-reload
+        # nft применяет все правила за одну операцию. Это последний шаг, который может завершиться ошибкой.
+        nft -f "$rules"
+    )
+    note "SSH: открыт порт $(printf '%s\n' "$ssh_ports" | paste -sd, -)"
     exec {lock_fd}>&-
     note "Публичные порты: профиль UFW Matrix-Public. Внешние интерфейсы: ${interfaces[*]}"
 }
@@ -1702,7 +1877,8 @@ install_matrix() {
 register_admin() {
     # Пароль передаётся файлом, а не в командной строке (в командной строке он виден в ps)
     local vars_file="$WORK_DIR/admin-vars.json"
-    (umask 077 && python3 -c 'import json,sys; print(json.dumps({"username": sys.argv[1], "password": sys.argv[2], "admin": "yes"}))' "$ADMIN_NICK" "$ADMIN_PASS" > "$vars_file")
+    (umask 077 && printf '%s' "$ADMIN_PASS" | python3 -c 'import json,sys; json.dump(
+        {"username": sys.argv[1], "password": sys.stdin.read(), "admin": "yes"}, sys.stdout)' "$ADMIN_NICK" > "$vars_file")
     # Ошибка регистрации не должна обесценивать уже выполненную установку
     if ansible-playbook -i inventory/hosts setup.yml --extra-vars "@$vars_file" --tags=register-user; then
         ADMIN_REGISTERED=yes
@@ -1743,7 +1919,7 @@ def read_vars(path):
 try:
     config = Path(sys.argv[1])
     repo = config.parents[3]
-    roles = ("base", "client-element", "ketesa", "element-admin", "bridge-mautrix-telegram")
+    roles = ("base", "client-element", "ketesa", "element-admin", "element-call", "bridge-mautrix-telegram")
     sources = [repo / "roles/custom" / ("matrix-" + role) / "defaults/main.yml" for role in roles]
     bridge = repo / sys.argv[2]
     sources += [bridge / "roles/telegram_bridge_remote/defaults/main.yml",
@@ -1798,7 +1974,7 @@ def web_url(service):
         return "плейбук поддерживает только путь /"
     if protocol not in ("http", "https") or re.search(r"[\s/?#@]", host) or not path.startswith("/"):
         raise ValueError
-    return f"{protocol}://{host}{path.rstrip('/')}/"
+    return f"{protocol}://{host.lower().rstrip('.')}{path.rstrip('/')}/"
 
 def homeserver():
     keys = ("matrix_synapse_public_baseurl", "matrix_homeserver_url")
@@ -1816,6 +1992,8 @@ def emit(key, get_value):
     except render_errors:
         pass  # Если поле определить не удалось, всё равно показываем остальные сервисы.
 
+emit("element_base", lambda: scalar("matrix_server_fqn_element"))
+emit("element_call_hostname", lambda: scalar("matrix_element_call_hostname"))
 emit("server_name", lambda: scalar("matrix_server_fqn_matrix"))
 emit("domain", lambda: scalar("matrix_domain"))
 emit("matrix", homeserver)
@@ -1859,11 +2037,12 @@ print_summary() {
         "Админка Ketesa" "${SERVICE[ketesa]}" \
         "Админка Element Admin" "${SERVICE[element_admin]}" \
         "Логин админа" "$ADMIN_NICK" \
-        "Пароль админа" "$pass_shown" \
         "Xray" "$(if [ "$NEED_XRAY" = yes ]; then echo /usr/local/etc/xray/config.json; else echo "не используется"; fi)" \
         "Мост Telegram" "$(bridge_summary_text)" \
         "Конфиг ansible" "$config" \
         "Параметры и секреты" "$ENV_FILE (не теряйте)"
+    # Пароль не должен попадать и в аргументы командной строки gum.
+    printf '  Пароль админа: %s\n' "$pass_shown" >&9
     note "Применить ручные правки vars.yml: cd $REPO_DIR && sudo ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start"
     note "Панель управления: sudo matrix-up   Обновление: sudo matrix-up --update"
     note "Переустановка (matrix-up --install или пункт панели) пересоздаёт vars.yml из шаблона, прошлый файл: vars.yml.bak-ДАТА. --update его не трогает."
@@ -1978,7 +2157,7 @@ bridge_detect() {
         BRIDGE_KIND=local
         image="$(yaml_value "$cfg" matrix_bridge_mautrix_telegram_container_image) $(yaml_value "$cfg" matrix_bridge_mautrix_telegram_container_image_self_build_repo)"
         if [[ "$image" == *telegram-bridge-advanced* ]]; then BRIDGE_FLAVOR=advanced; else BRIDGE_FLAVOR=original; fi
-    elif [ -f "$hosts" ] && grep -qE '^\[telegram_bridge_servers\][[:space:]]*$' "$hosts"; then
+    elif [ -f "$hosts" ] && grep -qE '^[[:space:]]*\[telegram_bridge_servers\][[:space:]]*([#;].*)?$' "$hosts"; then
         BRIDGE_KIND=remote BRIDGE_FLAVOR=advanced
         BRIDGE_HOST="$(bridge_inventory_value "$hosts" ansible_host)"
     elif [ -d "$BRIDGE_WSPROXY_DIR" ]; then
@@ -1990,7 +2169,7 @@ bridge_detect() {
 # (ansible_host без значения - имя хоста)
 bridge_inventory_value() {
     awk -v key="$2" '
-        /^\[/ { f = ($0 ~ /^\[telegram_bridge_servers\]/); next }
+        /^[[:space:]]*\[/ { f = ($0 ~ /^[[:space:]]*\[telegram_bridge_servers\][[:space:]]*([#;].*)?$/); next }
         f && NF && $1 !~ /^[#;]/ {
             for (i = 2; i <= NF; i++) if (index($i, key "=") == 1) { print substr($i, length(key) + 2); exit }
             if (key == "ansible_host") print $1
@@ -2081,7 +2260,13 @@ bridge_detect_personal() {
 
 # bridge_inventory hosts set|remove - группа [telegram_bridge_servers] в inventory/hosts
 bridge_inventory() {
+    local port
+    if [ "$2" = set ] && [ "$(bridge_inventory_value "$1" ansible_host)" = "$TG_HOST" ]; then
+        port="$(bridge_inventory_value "$1" ansible_port)"
+        if [ "${port:-22}" = "$TG_SSH_PORT" ]; then return 0; fi
+    fi
     python3 - "$1" "$2" "${TG_HOST:-}" "${TG_SSH_PORT:-22}" "$BRIDGE_SSH_KEY" <<'PY' || die "не удалось изменить $1"
+import re
 import sys
 
 path, mode, host, port, key = sys.argv[1:6]
@@ -2090,8 +2275,9 @@ with open(path, encoding="utf-8") as f:
 out, skip = [], False
 for line in lines:
     s = line.strip()
-    if s.startswith("[") and s.endswith("]"):
-        skip = s == "[telegram_bridge_servers]"
+    group = re.fullmatch(r"\[([^]]+)\]\s*(?:[#;].*)?", s)
+    if group:
+        skip = group[1] == "telegram_bridge_servers"
         if skip:
             continue
     if not skip:
@@ -2298,6 +2484,8 @@ path, begin, end = sys.argv[1:4]
 with open(path, encoding="utf-8") as f:
     lines = f.read().split("\n")
 out, inside = [], False
+shared = "matrix_appservice_double_puppet_enabled:"
+shared_setting = None
 for line in lines:
     if line.strip() == begin:
         inside = True
@@ -2307,6 +2495,10 @@ for line in lines:
         continue
     if not inside:
         out.append(line)
+    elif line.startswith(shared):
+        shared_setting = line
+if shared_setting and not any(line.startswith(shared) for line in out):
+    out.append(shared_setting)
 
 key_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):(.*)$")
 markers = ("matrix-telegram-registration", "/opt/matrix-telegram-wsproxy/registration.yaml")
@@ -2578,7 +2770,7 @@ bridge_prepare_vars() {
     fi
     bridge_detect_personal
     if [ "$TG_BRIDGE" = remote ]; then
-        bridge_inventory "$REPO_DIR/inventory/hosts" set
+        bridge_inventory "${1:-$REPO_DIR/inventory/hosts}" set
         # Регистрация уже есть (переустановка или ручная установка) - Synapse подключается сразу
         if [ -s "$BRIDGE_REGISTRATION" ]; then
             bridge_write_vars "$BRIDGE_VARS_FILE" remote synapse
@@ -2656,7 +2848,7 @@ $wired
         rm -rf "${REPO_DIR:?}/$BRIDGE_ROLE_DIR"
     fi
     env_set TG_BRIDGE none
-    PANEL_MSG="Мост Telegram удалён. Двойной вход (matrix_appservice_double_puppet_enabled) оставлен включённым."
+    PANEL_MSG="Мост Telegram удалён. Настройка двойного входа (matrix_appservice_double_puppet_enabled) сохранена."
     [ "$keep" = no ] || [ "$BRIDGE_KIND" != remote ] || PANEL_MSG+=" База моста осталась на ${BRIDGE_HOST:-его сервере} в $BRIDGE_REMOTE_DIR."
 }
 
@@ -2902,6 +3094,12 @@ from yaml.events import AliasEvent, ScalarEvent
 
 original, draft, *pairs = sys.argv[1:]
 changes = dict(zip(pairs[::2], pairs[1::2]))
+
+def encode(key):
+    if key in ("matrix_element_admin_enabled", "matrix_ketesa_enabled"):
+        return changes[key]  # Панель передаёт логическое значение YAML.
+    return json.dumps(changes[key])
+
 try:
     text = Path(original).read_bytes().decode("utf-8")
     root = yaml.compose(text, Loader=yaml.BaseLoader)
@@ -2921,7 +3119,7 @@ try:
             sys.exit(f"Проверьте значение {key.value} в vars.yml.")
         seen.add(key.value)
         start, end = value.start_mark.index, value.end_mark.index
-        replacement = json.dumps(changes[key.value])
+        replacement = encode(key.value)
         if isinstance(value, ScalarEvent) and value.anchor:
             replacement = "&" + value.anchor + " " + replacement
         if start == end:  # ключ с пустым значением
@@ -2932,12 +3130,12 @@ try:
     missing = [k for k in changes if k not in seen]
     if missing and root.flow_style:
         at = root.value[0][0].start_mark.index if root.value else root.end_mark.index - 1
-        fields = [k + ": " + json.dumps(changes[k]) for k in missing]
+        fields = [k + ": " + encode(k) for k in missing]
         edits.append((at, at, ", ".join(fields) + (", " if root.value else "")))
     elif missing:
         at = root.end_mark.index
         indent = " " * root.start_mark.column
-        lines = [indent + k + ": " + json.dumps(changes[k]) for k in missing]
+        lines = [indent + k + ": " + encode(k) for k in missing]
         edits.append((at, at, ("" if text[:at].endswith("\n") else newline) + newline.join(lines) + newline))
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
@@ -2951,8 +3149,8 @@ PY
 }
 
 # Удерживаем блокировку каталога до завершения замены и применения inventory.
-apply_web_address() (
-    local original="$1" draft="$2" active="$3" target dir backup temp
+apply_panel_config() (
+    local original="$1" draft="$2" action="$3" target dir backup temp
     shift 3
     target="$(realpath -e -- "$PANEL_CONFIG")"
     dir="$(dirname "$target")"
@@ -2972,23 +3170,51 @@ apply_web_address() (
             case "$1" in
                 matrix_ketesa_hostname) env_set KETESA_HOSTNAME "$2" ;;
                 matrix_ketesa_path_prefix) env_set KETESA_PATH_PREFIX "$2" ;;
-                matrix_client_element_hostname) env_set DOMAIN_WEB_CLIENT "$2" ;;
+                matrix_client_element_hostname | matrix_server_fqn_element) env_set DOMAIN_WEB_CLIENT "$2" ;;
+                matrix_ketesa_enabled) env_set KETESA_ENABLED "$2" ;;
+                matrix_element_admin_enabled)
+                    env_set ELEMENT_ADMIN_ENABLED "$2"
+                    if [ "$2" = true ] && is_domain "${SERVICE[element_admin_hostname]:-}"; then
+                        env_set DOMAIN_ADMIN_PANEL "${SERVICE[element_admin_hostname]}"
+                    fi
+                    ;;
                 matrix_element_admin_hostname) env_set DOMAIN_ADMIN_PANEL "$2" ;;
             esac
             shift 2
         done
         mv -fT -- "$temp" "$target"
     fi
-    if [ "$active" = true ]; then
+    if [ "$action" != save ]; then
         cd "$(find_repo_dir)"
         load_proxy_env
-        run_with_retry "ansible-playbook -i inventory/hosts setup.yml --tags=install-all,start" 3 \
-            || die "Адрес сохранён, но плейбук не завершился. Чтобы повторить, откройте «Адреса веб-интерфейсов» и примените этот адрес ещё раз."
+        if [ "$action" = setup ]; then
+            apply_setup_all
+        else
+            run_with_retry "ansible-playbook -i inventory/hosts setup.yml --tags=install-all,start" 3 \
+                || die "Адрес сохранён, но плейбук не завершился. Чтобы повторить, откройте «Адреса веб-интерфейсов» и примените этот адрес ещё раз."
+        fi
     fi
 )
 
+check_web_address() {
+    local name="$1" label="$2" url="${SERVICE[${1}_url]:-}" other other_url
+    if [[ "$url" != https://* && "$url" != http://* ]]; then
+        PANEL_MSG="Не удалось определить итоговый URL $label."
+        return 1
+    fi
+    for other in ketesa element_admin element; do
+        other_url="${SERVICE[$other]}"
+        if [ "$other" != "$name" ] && [ "${url#*://}" = "${other_url#*://}" ]; then
+            PANEL_MSG="Этот домен и путь уже использует другой веб-интерфейс: $other_url"
+            return 1
+        fi
+    done
+    return 0
+}
+
 panel_web_addresses() {
-    local choice name service hostname path active old_host old_path url other other_url question rc
+    local choice name service hostname path active old_host old_path url question rc action=save
+    local element_base admin_host call_host
     local original="$WORK_DIR/address-original" draft="$WORK_DIR/address-draft" changes=()
     local page=services message="" value
     while true; do
@@ -3022,6 +3248,9 @@ panel_web_addresses() {
                 hostname="$old_host"
                 path=/
                 [ "$service" != ketesa ] || path="$old_path"
+                element_base="${SERVICE[element_base]:-}"
+                admin_host="${SERVICE[element_admin_hostname]:-}"
+                call_host="${SERVICE[element_call_hostname]:-}"
                 page=host
                 ;;
             host)
@@ -3054,23 +3283,31 @@ panel_web_addresses() {
                 changes=()
                 [ "$hostname" = "$old_host" ] || changes+=("matrix_${service}_hostname" "$hostname")
                 [ "$path" = "$old_path" ] || changes+=("matrix_${service}_path_prefix" "$path")
+                if [ "$name" = element ] && [ "$hostname" != "$element_base" ]; then
+                    changes+=(matrix_server_fqn_element "$hostname")
+                fi
                 if ! write_address_draft "$original" "$draft" "${changes[@]}"; then
                     PANEL_MSG="Не удалось подготовить новый адрес $choice."
                     return 0
                 fi
                 read_service_addresses "$PANEL_CONFIG" "$draft"
-                url="${SERVICE[${name}_url]:-}"
-                if [[ "$url" != https://* && "$url" != http://* ]]; then
-                    PANEL_MSG="Не удалось определить итоговый URL $choice."
-                    return 0
-                fi
-                for other in ketesa element_admin element; do
-                    other_url="${SERVICE[$other]}"
-                    if [ "$other" != "$name" ] && [ "${url#*://}" = "${other_url#*://}" ]; then
-                        PANEL_MSG="Этот домен и путь уже использует другой веб-интерфейс: $other_url"
-                        return 0
+                # Element Admin и Element Call могут наследовать свои домены от Element Web.
+                if [ "$name" = element ] && [ "$hostname" != "$element_base" ]; then
+                    local preserve=()
+                    if [ -n "$admin_host" ] && [ "${SERVICE[element_admin_hostname]:-}" != "$admin_host" ]; then
+                        preserve+=(matrix_element_admin_hostname "$admin_host")
                     fi
-                done
+                    if [ -n "$call_host" ] && [ "${SERVICE[element_call_hostname]:-}" != "$call_host" ]; then
+                        preserve+=(matrix_element_call_hostname "$call_host")
+                    fi
+                    if [ "${#preserve[@]}" -gt 0 ]; then
+                        changes+=("${preserve[@]}")
+                        write_address_draft "$original" "$draft" "${changes[@]}" || die "не удалось сохранить домены остальных сервисов"
+                        read_service_addresses "$PANEL_CONFIG" "$draft"
+                    fi
+                fi
+                check_web_address "$name" "$choice" || return 0
+                url="${SERVICE[${name}_url]}"
                 if [ "$service" = client_element ] && [ -n "$old_path" ] && [ "$old_path" != / ]; then
                     ui_table "Текущий путь $choice" "$old_path" "Новый адрес $choice" "$url"
                 else
@@ -3093,7 +3330,8 @@ panel_web_addresses() {
     done
     STEP_NO=0
     STEP_TOTAL=1
-    run_step "Сохранение адреса $choice" apply_web_address "$original" "$draft" "$active" "${changes[@]}"
+    [ "$active" != true ] || action=install
+    run_step "Сохранение адреса $choice" apply_panel_config "$original" "$draft" "$action" "${changes[@]}"
     PANEL_MSG="Адрес $choice сохранён для следующего включения: $url"
     [ "$active" != true ] || PANEL_MSG="Адрес $choice применён: $url"
 }
@@ -3154,17 +3392,19 @@ yaml_set() {
 apply_setup_all() {
     run_with_retry "ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start" 3 \
         || die "плейбук завершился с ошибкой. Прошлый vars.yml сохранён рядом как vars.yml.bak-ДАТА.
-Повторить вручную: cd $REPO_DIR && sudo ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start"
+Повторить вручную: cd $PWD && sudo ansible-playbook -i inventory/hosts setup.yml --tags=setup-all,start"
 }
 
 # panel_toggle ketesa|element_admin - установить или удалить админку
 panel_toggle() {
-    local what="$1" key envkey label current new action process hostname="" rc=0
+    local what="$1" key label current new action process hostname="" rc=0
+    local original="$WORK_DIR/toggle-original" draft="$WORK_DIR/toggle-draft" changes=()
     case "$what" in
-        ketesa) key=matrix_ketesa_enabled envkey=KETESA_ENABLED label="Ketesa" ;;
-        element_admin) key=matrix_element_admin_enabled envkey=ELEMENT_ADMIN_ENABLED label="Element Admin" ;;
+        ketesa) key=matrix_ketesa_enabled label="Ketesa" ;;
+        element_admin) key=matrix_element_admin_enabled label="Element Admin" ;;
     esac
-    read_service_addresses "$PANEL_CONFIG"
+    cp -- "$PANEL_CONFIG" "$original"
+    read_service_addresses "$PANEL_CONFIG" "$original"
     current="${SERVICE[$key]:-}"
     if [ -z "$current" ]; then
         PANEL_MSG="Не удалось определить $key в $PANEL_CONFIG"
@@ -3187,31 +3427,23 @@ panel_toggle() {
             return 0
         fi
     fi
+    changes=("$key" "$new")
+    [ -z "$hostname" ] || changes+=(matrix_element_admin_hostname "$hostname")
+    write_address_draft "$original" "$draft" "${changes[@]}" || die "не удалось изменить параметры $label"
+    if [ "$new" = true ]; then
+        read_service_addresses "$PANEL_CONFIG" "$draft"
+        check_web_address "$what" "$label" || return 0
+    fi
     rc=0
     ui_yes_no "$action админку $label? Плейбук применит изменения, это займёт 10–20 минут." yes || rc=$?
     [ "$rc" -eq 0 ] || return 0
 
-    cp -p "$PANEL_CONFIG" "$PANEL_CONFIG.bak-$(date +%Y%m%d-%H%M%S)"
-    yaml_set "$PANEL_CONFIG" "$key" "$new"
-    [ -z "$hostname" ] || yaml_set "$PANEL_CONFIG" matrix_element_admin_hostname "\"$hostname\""
-    # Запоминаем выбор для переустановки
-    if [ -s "$ENV_FILE" ]; then
-        env_set "$envkey" "$new"
-        if [ "$what" = element_admin ] && [ "$new" = true ]; then
-            local saved_host="${hostname:-${SERVICE[element_admin_hostname]:-}}"
-            if is_domain "$saved_host"; then env_set DOMAIN_ADMIN_PANEL "$saved_host"; fi
-        fi
-    fi
-
-    REPO_DIR="$(find_repo_dir)"
-    cd "$REPO_DIR" || die "директория $REPO_DIR недоступна"
-    load_proxy_env
     ui_clear
-    ui_banner "Matrix · $process админки $label" "изменён $PANEL_CONFIG (прошлый: vars.yml.bak-ДАТА)"
+    ui_banner "Matrix · $process админки $label" "$PANEL_CONFIG"
     STEP_NO=0
     STEP_TOTAL=1
     STEP_HINT="10–20 минут, подробности: tail -f $LOG_FILE"
-    run_step "Применение настроек (setup-all)" apply_setup_all
+    run_step "Применение настроек (setup-all)" apply_panel_config "$original" "$draft" setup "${changes[@]}"
     STEP_HINT=""
     if [ "$new" = true ]; then
         PANEL_MSG="Админка $label установлена"
@@ -3335,19 +3567,20 @@ bump_validated_version() {
 self_update() {
     [ "$SELF_UPDATE" = yes ] || return 0
     echo "Проверяем, нет ли новой версии скрипта..."
-    local latest
-    latest="$(git ls-remote --tags --refs "$PROJECT_URL.git" 2> /dev/null \
-        | sed -n 's#.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1 || true)"
-    if [ -z "$latest" ]; then
+    local tags latest newest major="${RELEASE_TAG%%.*}"
+    tags="$(git ls-remote --tags --refs "$PROJECT_URL.git" 2> /dev/null \
+        | sed -nE 's|.*refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$|\1|p' | sort -V)" || tags=""
+    if [ -z "$tags" ]; then
         warn "не удалось узнать последнюю версию скрипта, продолжаем с $RELEASE_TAG"
         return 0
     fi
-    if [ "$(printf '%s\n%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -1)" = "$RELEASE_TAG" ]; then
-        echo "Скрипт актуален ($RELEASE_TAG)"
-        return 0
+    newest="$(tail -1 <<< "$tags")"
+    if [ "${newest%%.*}" != "$major" ] && [ "$(printf '%s\n%s\n' "$newest" "$RELEASE_TAG" | sort -V | tail -1)" = "$newest" ]; then
+        warn "вышла версия скрипта $newest с несовместимыми изменениями. Описание: $PROJECT_URL/releases. Автоматически обновляем только $major.x"
     fi
-    if [ "${latest%%.*}" != "${RELEASE_TAG%%.*}" ]; then
-        warn "вышла версия скрипта $latest с несовместимыми изменениями, автоматически на неё не переходим. Прочитайте описание: $PROJECT_URL/releases. Продолжаем с $RELEASE_TAG"
+    latest="$(awk -F. -v major="$major" '$1 == major {tag=$0} END {print tag}' <<< "$tags")"
+    if [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$latest" "$RELEASE_TAG" | sort -V | tail -1)" = "$RELEASE_TAG" ]; then
+        echo "Скрипт актуален ($RELEASE_TAG)"
         return 0
     fi
 
