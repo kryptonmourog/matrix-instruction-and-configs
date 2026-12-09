@@ -90,6 +90,18 @@ This can happen when the Matrix server still holds the bot's cross-signing keys 
 
 </details>
 
+## Testing the control panel
+
+On a small terminal, **Состояние сервера** opens a scrollable status page. Press `q` to return to the menu. In the address editor, Esc goes back one step and keeps previously submitted values in the draft. In plain mode, enter `<` in an input field to go back.
+
+The tests press keys in tmux, read the visible screen and check what the installer saved. On Linux, install tmux, bubblewrap, Python 3 with PyYAML and Jinja2, and the gum version pinned in the script. With gum on `PATH`, run this from the checkout.
+
+```bash
+python3 tests/test_panel.py -v
+```
+
+To use the installer's copy of gum, set `GUM=/usr/local/lib/matrix_up/gum-2.0.2/gum`. If Ubuntu restricts user namespaces, run `sudo env GUM=/path/to/gum /usr/bin/python3 tests/test_panel.py -v`. The tests use a temporary filesystem with networking disabled. Stand-ins record the Ansible, UFW and nftables commands when settings are applied. GitHub Actions runs the same scenarios on Ubuntu.
+
 ## Project resources
 
 - [Installation script](scripts/matrix_up.sh) and [configuration templates](configs/).

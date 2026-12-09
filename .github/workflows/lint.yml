@@ -37,3 +37,14 @@ jobs:
         run: |
           sudo apt-get install -y -qq python3-yaml
           python3 -c "import yaml; yaml.safe_load(open('configs/vars.yml', encoding='utf-8')); print('ok')"
+
+      - name: exercise the control panel with a terminal
+        run: |
+          sudo apt-get install -y -qq tmux bubblewrap python3-jinja2
+          version=$(sed -n 's/^GUM_VERSION="\(.*\)"/\1/p' scripts/matrix_up.sh)
+          checksum=$(sed -n 's/^GUM_SHA256_X86_64="\(.*\)"/\1/p' scripts/matrix_up.sh)
+          name="gum_${version}_Linux_x86_64"
+          curl -fsSL "https://github.com/charmbracelet/gum/releases/download/v$version/$name.tar.gz" -o "$RUNNER_TEMP/gum.tar.gz"
+          echo "$checksum  $RUNNER_TEMP/gum.tar.gz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/gum.tar.gz" -C "$RUNNER_TEMP" "$name/gum"
+          sudo env GUM="$RUNNER_TEMP/$name/gum" /usr/bin/python3 tests/test_panel.py -v

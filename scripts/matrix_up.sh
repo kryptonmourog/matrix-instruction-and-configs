@@ -258,9 +258,13 @@ ui_init() {
 
 ui_banner() {
     if [ "$UI" = gum ]; then
+        local cols width_args=()
+        if read -r _ cols < <(stty size) && (( cols > 6 && (${#1} + 6 > cols || ${#2} + 6 > cols) )); then
+            width_args=(--width "$cols")
+        fi
         # Отступы - обычными переводами строки: --margin у gum рисует строки из пробелов
         printf '\n' >&9
-        "$GUM" style --border rounded --border-foreground "$UI_ACCENT" --padding "0 2" \
+        "$GUM" style --border rounded --border-foreground "$UI_ACCENT" --padding "0 2" "${width_args[@]}" \
             -- "$("$GUM" style --bold --foreground "$UI_ACCENT" -- "$1")" "$("$GUM" style --faint -- "$2")" >&9
         printf '\n' >&9
     else
@@ -279,20 +283,27 @@ ui_section() {
 
 # ui_table подпись значение [подпись значение ...] - две колонки в рамке
 ui_table() {
-    local labels=() values=() i
+    local labels=() values=() i label_width=0 value_width=0 cols=0 output=1
     while [ "$#" -ge 2 ]; do
         labels+=("$1")
         values+=("$2")
+        [ "${#1}" -le "$label_width" ] || label_width=${#1}
+        [ "${#2}" -le "$value_width" ] || value_width=${#2}
         shift 2
     done
     if [ "$UI" = gum ]; then
+        output=9
+        read -r _ cols < <(stty size) || cols=0
+    fi
+    # Если таблица шире терминала, её рамка при переносе разрывает строки.
+    if (( cols >= label_width + value_width + 6 )); then
         local c1 c2
         c1="$("$GUM" style --foreground 245 -- "${labels[@]}")"
         c2="$("$GUM" style --margin "0 0 0 2" -- "${values[@]}")"
         "$GUM" join --horizontal "$c1" "$c2" | "$GUM" style --border rounded --border-foreground 240 --padding "0 1" >&9
     else
         for i in "${!labels[@]}"; do
-            printf '  %s: %s\n' "${labels[$i]}" "${values[$i]}"
+            printf '  %s: %s\n' "${labels[$i]}" "${values[$i]}" >&"$output"
         done
     fi
 }
@@ -631,6 +642,9 @@ mapping = {
     "matrix_domain": "DOMAIN",
     "matrix_server_fqn_matrix": "DOMAIN_MATRIX",
     "matrix_server_fqn_element": "DOMAIN_WEB_CLIENT",
+    "matrix_client_element_hostname": "DOMAIN_WEB_CLIENT",
+    "matrix_ketesa_hostname": "KETESA_HOSTNAME",
+    "matrix_ketesa_path_prefix": "KETESA_PATH_PREFIX",
     "matrix_element_admin_hostname": "DOMAIN_ADMIN_PANEL",
     "coturn_hostname": "DOMAIN_COTURN",
     "matrix_element_call_hostname": "DOMAIN_CALL",
@@ -667,7 +681,11 @@ with open(sys.argv[1], encoding="utf-8") as f:
         if key in mapping and value and "{{" not in value and "$" not in value and '"' not in value:
             if mapping[key] in toggles:
                 value = "true" if value.lower() in ("true", "yes", "on") else "false"
-            found[mapping[key]] = value
+            # Домен, заданный для роли, имеет приоритет над основным доменом в плейбуке.
+            if key == "matrix_server_fqn_element":
+                found.setdefault("DOMAIN_WEB_CLIENT", value)
+            else:
+                found[mapping[key]] = value
 found["NEED_XRAY"] = "yes" if uses_proxy else "no"
 # Мост: на этом сервере (встроенная роль) или на отдельном (роль telegram-advanced)
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -1023,6 +1041,7 @@ run_questions() {
         rc=0
         ask_field "${QUESTIONS[$i]}" || rc=$?
         if [ "$rc" -eq "$BACK" ]; then
+            if [ "$i" -eq 0 ] && [ "$BRIDGE_ONLY" = yes ]; then return "$BACK"; fi
             prev_question "$i"
             i="$PREV_INDEX"
             continue
@@ -2488,37 +2507,34 @@ bridge_panel_context() {
 # Пункт панели: установить мост (new), подключить установленный вручную (adopt),
 # перевести оригинальный mautrix-telegram на форк (upgrade)
 panel_bridge_install() {
-    local how="$1" rc=0 saved_questions=("${QUESTIONS[@]}")
+    local how="$1" rc first=0 BRIDGE_ONLY=yes
+    local QUESTIONS=(TG_BRIDGE TG_API_ID TG_API_HASH TG_HOST TG_SSH_PORT TG_ENCRYPTION TG_DIRECT_MEDIA TG_MEDIA_DOMAIN TG_ADMIN)
+    local -A ASKED_FIELDS=()
     find_single_config
     REPO_DIR="$(find_repo_dir)"
     prepare_env_file
     bridge_panel_context "$PANEL_CONFIG"
-    BRIDGE_ONLY=yes
-    ASKED_FIELDS=()
     case "$how" in
         new) ASKED_FIELDS[TG_BRIDGE]=1 ;;
         adopt) env_set TG_BRIDGE remote ;;
         upgrade) env_set TG_BRIDGE local ;;
     esac
-    QUESTIONS=(TG_BRIDGE TG_API_ID TG_API_HASH TG_HOST TG_SSH_PORT TG_ENCRYPTION TG_DIRECT_MEDIA TG_MEDIA_DOMAIN TG_ADMIN)
     ui_clear
     case "$how" in
         new) ui_banner "Matrix · мост Telegram" "telegram-bridge-advanced: папки, комментарии, опросы и другое" ;;
         adopt) ui_banner "Matrix · мост Telegram" "подключение моста, установленного вручную: его база и вход в Telegram сохранятся" ;;
         upgrade) ui_banner "Matrix · мост Telegram" "переход с mautrix-telegram на telegram-bridge-advanced: база и вход в Telegram сохранятся" ;;
     esac
-    run_questions 0
-    if [ "$TG_BRIDGE" = none ]; then
-        QUESTIONS=("${saved_questions[@]}")
-        return 0
-    fi
     while true; do
         rc=0
+        run_questions "$first" || rc=$?
+        [ "$rc" != "$BACK" ] || return 0
+        [ "$rc" -eq 0 ] || exit "$rc"
+        [ "$TG_BRIDGE" != none ] || return 0
         review_answers "Начать" || rc=$?
-        [ "$rc" -eq "$BACK" ] || break
-        run_questions "$((${#QUESTIONS[@]} - 1))"
+        [ "$rc" = "$BACK" ] || break
+        first=$((${#QUESTIONS[@]} - 1))
     done
-    QUESTIONS=("${saved_questions[@]}")
     TG_ADMIN="$(env_get TG_ADMIN)"
     if [ "$TG_BRIDGE" = remote ] && ! ensure_bridge_ssh; then
         PANEL_MSG="Мост не установлен: нет доступа к серверу моста по SSH"
@@ -2806,7 +2822,6 @@ panel_status() {
     docker_state="$(systemctl is-active docker 2> /dev/null || true)"
     disk="$(df -h / | awk 'NR == 2 {print $3 " из " $2 " (" $5 ")"}')"
     repo="$(find_repo_dir)"
-    bridge_detect "$PANEL_CONFIG"
     ui_section "Состояние"
     ui_table \
         "Сервисы Matrix" "работают: $active, с ошибкой: $failed" \
@@ -2973,83 +2988,109 @@ apply_web_address() (
 )
 
 panel_web_addresses() {
-    local choice name service hostname path active old_host old_path url other other_url question rc=0
+    local choice name service hostname path active old_host old_path url other other_url question rc
     local original="$WORK_DIR/address-original" draft="$WORK_DIR/address-draft" changes=()
-    cp -- "$PANEL_CONFIG" "$original"
-    read_service_addresses "$PANEL_CONFIG" "$original"
-    ui_clear
-    ui_banner "Адреса веб-интерфейсов" "Для нового домена направьте DNS-запись на этот сервер."
-    ui_table "Ketesa" "${SERVICE[ketesa]}" "Element Admin" "${SERVICE[element_admin]}" "Element Web" "${SERVICE[element]}"
-    choice="$(ui_menu "Адрес какого сервиса изменить?" "Ketesa" "Element Admin" "Element Web" "Назад")" || rc=$?
-    [ "$rc" != "$BACK" ] && [ "$choice" != "Назад" ] || return 0
-    [ "$rc" -eq 0 ] || exit "$rc"
-    case "$choice" in
-        Ketesa) name=ketesa service=ketesa ;;
-        "Element Admin") name=element_admin service=element_admin ;;
-        "Element Web") name=element service=client_element ;;
-    esac
-    active="${SERVICE[matrix_${service}_enabled]:-}"
-    if [ -z "$active" ]; then
-        PANEL_MSG="Не удалось определить, включён ли $choice в vars.yml."
-        return 0
-    fi
-    old_host="${SERVICE[${name}_hostname]:-}"
-    old_path="${SERVICE[${name}_path]:-}"
-    hostname="$old_host"
+    local page=services message="" value
     while true; do
-        hostname="$(prompt_value "Домен $choice" "$hostname")" || rc=$?
-        [ "$rc" != "$BACK" ] || return 0
-        [ "$rc" -eq 0 ] || exit "$rc"
-        hostname="$(normalize_domain "$hostname")"
-        if [ -n "$hostname" ] && [ "$hostname" = "$old_host" ]; then break; fi
-        if is_domain "$hostname" && [ "${#hostname}" -le 253 ] && [[ ! "$hostname" =~ [^.]{64} ]]; then break; fi
-        ui_invalid "Введите доменное имя, например ketesa.example.org."
-    done
-    path=/
-    if [ "$service" = ketesa ]; then
-        path="$old_path"
-        while true; do
-            path="$(prompt_value "Путь $choice (например / или /admin)" "$path")" || rc=$?
-            [ "$rc" != "$BACK" ] || return 0
-            [ "$rc" -eq 0 ] || exit "$rc"
-            if [ "$path" = / ] || { [[ "$path" = /* ]] && [ "$path" = "$old_path" ]; }; then break; fi
-            path="${path%/}"
-            if [[ "$path" =~ ^(/[a-zA-Z0-9._~-]+)+$ ]] && [[ ! "$path/" =~ /\.\.?/ ]]; then break; fi
-            ui_invalid "Введите путь вида / или /apps/admin."
-        done
-    fi
-    [ "$hostname" = "$old_host" ] || changes+=("matrix_${service}_hostname" "$hostname")
-    [ "$path" = "$old_path" ] || changes+=("matrix_${service}_path_prefix" "$path")
-    if ! write_address_draft "$original" "$draft" "${changes[@]}"; then
-        PANEL_MSG="Не удалось подготовить новый адрес $choice."
-        return 0
-    fi
-    read_service_addresses "$PANEL_CONFIG" "$draft"
-    url="${SERVICE[${name}_url]:-}"
-    if [[ "$url" != https://* && "$url" != http://* ]]; then
-        PANEL_MSG="Не удалось определить итоговый URL $choice."
-        return 0
-    fi
-    for other in ketesa element_admin element; do
-        other_url="${SERVICE[$other]}"
-        if [ "$other" != "$name" ] && [ "${url#*://}" = "${other_url#*://}" ]; then
-            PANEL_MSG="Этот домен и путь уже использует другой веб-интерфейс: $other_url"
-            return 0
+        ui_clear
+        rc=0
+        if [ -n "$message" ]; then
+            ui_invalid "$message"
+            message=""
         fi
+        case "$page" in
+            services)
+                cp -- "$PANEL_CONFIG" "$original"
+                read_service_addresses "$PANEL_CONFIG" "$original"
+                ui_banner "Адреса веб-интерфейсов" "Для нового домена направьте DNS-запись на этот сервер."
+                ui_table "Ketesa" "${SERVICE[ketesa]}" "Element Admin" "${SERVICE[element_admin]}" "Element Web" "${SERVICE[element]}"
+                choice="$(ui_menu "Адрес какого сервиса изменить?" "Ketesa" "Element Admin" "Element Web" "Назад")" || rc=$?
+                [ "$rc" != "$BACK" ] && [ "$choice" != "Назад" ] || return 0
+                [ "$rc" -eq 0 ] || exit "$rc"
+                case "$choice" in
+                    Ketesa) name=ketesa service=ketesa ;;
+                    "Element Admin") name=element_admin service=element_admin ;;
+                    "Element Web") name=element service=client_element ;;
+                esac
+                active="${SERVICE[matrix_${service}_enabled]:-}"
+                if [ -z "$active" ]; then
+                    message="Не удалось определить, включён ли $choice в vars.yml."
+                    continue
+                fi
+                old_host="${SERVICE[${name}_hostname]:-}"
+                old_path="${SERVICE[${name}_path]:-}"
+                hostname="$old_host"
+                path=/
+                [ "$service" != ketesa ] || path="$old_path"
+                page=host
+                ;;
+            host)
+                value="$(prompt_value "Домен $choice" "$hostname")" || rc=$?
+                if [ "$rc" = "$BACK" ]; then page=services; continue; fi
+                [ "$rc" -eq 0 ] || exit "$rc"
+                hostname="$(normalize_domain "$value")"
+                if { [ -n "$hostname" ] && [ "$hostname" = "$old_host" ]; } ||
+                    { is_domain "$hostname" && [ "${#hostname}" -le 253 ] && [[ ! "$hostname" =~ [^.]{64} ]]; }; then
+                    if [ "$service" = ketesa ]; then page=path; else page=preview; fi
+                else
+                    message="Введите доменное имя, например ketesa.example.org."
+                fi
+                ;;
+            path)
+                value="$(prompt_value "Путь $choice (например / или /admin)" "$path")" || rc=$?
+                if [ "$rc" = "$BACK" ]; then page=host; continue; fi
+                [ "$rc" -eq 0 ] || exit "$rc"
+                path="$value"
+                if [ "$path" != / ] && ! { [[ "$path" = /* ]] && [ "$path" = "$old_path" ]; }; then
+                    path="${path%/}"
+                    if [[ ! "$path" =~ ^(/[a-zA-Z0-9._~-]+)+$ || "$path/" =~ /\.\.?/ ]]; then
+                        message="Введите путь вида / или /apps/admin."
+                        continue
+                    fi
+                fi
+                page=preview
+                ;;
+            preview)
+                changes=()
+                [ "$hostname" = "$old_host" ] || changes+=("matrix_${service}_hostname" "$hostname")
+                [ "$path" = "$old_path" ] || changes+=("matrix_${service}_path_prefix" "$path")
+                if ! write_address_draft "$original" "$draft" "${changes[@]}"; then
+                    PANEL_MSG="Не удалось подготовить новый адрес $choice."
+                    return 0
+                fi
+                read_service_addresses "$PANEL_CONFIG" "$draft"
+                url="${SERVICE[${name}_url]:-}"
+                if [[ "$url" != https://* && "$url" != http://* ]]; then
+                    PANEL_MSG="Не удалось определить итоговый URL $choice."
+                    return 0
+                fi
+                for other in ketesa element_admin element; do
+                    other_url="${SERVICE[$other]}"
+                    if [ "$other" != "$name" ] && [ "${url#*://}" = "${other_url#*://}" ]; then
+                        PANEL_MSG="Этот домен и путь уже использует другой веб-интерфейс: $other_url"
+                        return 0
+                    fi
+                done
+                if [ "$service" = client_element ] && [ -n "$old_path" ] && [ "$old_path" != / ]; then
+                    ui_table "Текущий путь $choice" "$old_path" "Новый адрес $choice" "$url"
+                else
+                    ui_table "Новый адрес $choice" "$url"
+                fi
+                if [ "$active" = true ]; then
+                    question="Применить адрес? Плейбук обновит настройки и перезапустит сервисы Matrix."
+                else
+                    question="Сохранить адрес? $choice выключен. Адрес начнёт действовать при включении."
+                fi
+                ui_yes_no "$question" no || rc=$?
+                case "$rc" in
+                    0) break ;;
+                    1) return 0 ;;
+                    "$BACK") if [ "$service" = ketesa ]; then page=path; else page=host; fi ;;
+                    *) exit "$rc" ;;
+                esac
+                ;;
+        esac
     done
-    if [ "$service" = client_element ] && [ -n "$old_path" ] && [ "$old_path" != / ]; then
-        ui_table "Текущий путь $choice" "$old_path" "Новый адрес $choice" "$url"
-    else
-        ui_table "Новый адрес $choice" "$url"
-    fi
-    if [ "$active" = true ]; then
-        question="Применить адрес? Плейбук обновит настройки и перезапустит сервисы Matrix."
-    else
-        question="Сохранить адрес? $choice выключен. Адрес начнёт действовать при включении."
-    fi
-    ui_yes_no "$question" no || rc=$?
-    if [ "$rc" = 1 ] || [ "$rc" = "$BACK" ]; then return 0; fi
-    [ "$rc" -eq 0 ] || exit "$rc"
     STEP_NO=0
     STEP_TOTAL=1
     run_step "Сохранение адреса $choice" apply_web_address "$original" "$draft" "$active" "${changes[@]}"
@@ -3076,6 +3117,7 @@ panel_exec() {
     ui_clear
     rm -rf "$WORK_DIR"
     WORK_DIR=""
+    [ "$UI_REQUEST" != plain ] || set -- "$@" --plain
     exec bash "$SCRIPT_PATH" "$@"
 }
 
@@ -3190,13 +3232,19 @@ admin_menu_label() {
 
 # Панель перерисовывается целиком при каждом показе меню: заголовок, состояние, сообщение, меню
 run_panel() {
-    local choice rc ketesa_item element_admin_item bridge_items
+    local choice rc ketesa_item element_admin_item bridge_items rows cols status_item
     while true; do
         ui_clear
         find_single_config
         read_service_addresses "$PANEL_CONFIG"
         ui_banner "Matrix · панель управления" "${SERVICE[server_name]:-сервер Matrix} · версия скрипта: $RELEASE_TAG"
-        panel_status
+        bridge_detect "$PANEL_CONFIG"
+        status_item="Обновить состояние"
+        if [ "$UI" = gum ] && read -r rows cols < <(stty size) && { [ "$rows" -lt 38 ] || [ "$cols" -lt 80 ]; }; then
+            status_item="Состояние сервера"
+        else
+            panel_status
+        fi
         if [ -n "$PANEL_MSG" ]; then
             note "$PANEL_MSG"
             PANEL_MSG=""
@@ -3204,7 +3252,6 @@ run_panel() {
         rc=0
         ketesa_item="$(admin_menu_label matrix_ketesa_enabled "Ketesa")"
         element_admin_item="$(admin_menu_label matrix_element_admin_enabled "Element Admin")"
-        # bridge_detect уже вызван в panel_status
         case "$BRIDGE_KIND" in
             none) bridge_items=("Установить мост Telegram") ;;
             manual) bridge_items=("Подключить мост Telegram к matrix-up" "Удалить мост Telegram") ;;
@@ -3218,7 +3265,7 @@ run_panel() {
             *) bridge_items=("Удалить мост Telegram") ;;
         esac
         choice="$(ui_menu "Что сделать?" \
-            "Обновить состояние" \
+            "$status_item" \
             "Обновить Matrix" \
             "Публичные порты" \
             "$ketesa_item" \
@@ -3228,9 +3275,11 @@ run_panel() {
             "Изменить параметры и переустановить" \
             "Журнал последней установки" \
             "Выход")" || rc=$?
-        [ "$rc" -eq 0 ] || exit 0
+        [ "$rc" != "$BACK" ] || exit 0
+        [ "$rc" -eq 0 ] || exit "$rc"
         case "$choice" in
             "Обновить состояние") ;;
+            "Состояние сервера") (UI=plain; panel_status) | "$GUM" pager --soft-wrap || true ;;
             *"админку Ketesa") panel_toggle ketesa ;;
             *"админку Element Admin") panel_toggle element_admin ;;
             "Обновить Matrix") panel_exec --update ;;
@@ -3322,7 +3371,9 @@ self_update() {
     fi
     echo "Скрипт обновлён: $RELEASE_TAG -> $latest ($self). Запускаем новую версию..."
     rm -rf "$WORK_DIR"
-    exec bash "$self" --update --no-self-update
+    set -- --update --no-self-update
+    [ "$UI_REQUEST" != plain ] || set -- "$@" --plain
+    exec bash "$self" "$@"
 }
 
 update_matrix() {
